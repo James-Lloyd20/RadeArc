@@ -5,6 +5,9 @@ name: Build NVMTL plugin
 # patches/nvmtl, so a fix can ship without waiting for a nullarc release. The unpatched build is compared with the
 # released binary first, to show the source is what the release was built from.
 on:
+  # a workflow that is not on the default branch cannot be started by hand: a push of a patch starts it
+  push:
+    paths: [ 'patches/nvmtl/**', '.github/workflows/build-nvmtl.yml' ]
   workflow_dispatch:
     inputs:
       tag:
@@ -18,7 +21,7 @@ jobs:
   build:
     runs-on: macos-15-intel
     env:
-      TAG: ${{ inputs.tag }}
+      TAG: ${{ inputs.tag || 'v0.4.0-alpha' }}
       GH_TOKEN: ${{ github.token }}
     steps:
     - uses: actions/checkout@v4
