@@ -137,6 +137,10 @@ enum {
 #define PHX_PPSMC_AllowGfxOff          0x19u
 #define PHX_PPSMC_DisallowGfxOff       0x1Au
 #define PHX_PPSMC_EnableGfxImu         0x16u  /* smu_v13_0_4_ppsmc.h: power up GFX via the IMU (APU GFX bring-up) */
+#define PHX_PPSMC_PowerDownVcn         0x06u  /* smu_v13_0_4_ppsmc.h: VCN is power gated by default */
+#define PHX_PPSMC_PowerUpVcn           0x07u
+#define PHX_PPSMC_PowerDownJpeg        0x21u
+#define PHX_PPSMC_PowerUpJpeg          0x22u
 
 /* n48n_info.flags */
 #define PHXN_INFO_HUNG         (1u << 0)

@@ -26,7 +26,7 @@
 #include "rdna3_chip_profile.h"
 #include "phx_dcn_i2c.h"
 
-#define PHX_KEXT_BUILD 47u
+#define PHX_KEXT_BUILD 48u
 
 // debug.phxbos_flush: how a client's BOs are made coherent around each submission and each completed wait.
 // 2 = clflush every line (the bring-up way), 1 = clflushopt (the same lines, pipelined), 0 = none (the GPU maps system
@@ -2224,6 +2224,10 @@ IOReturn IOAccelPhxNativeClient::doDbgSmu(IOExternalMethodArguments *a) {
     case PHX_PPSMC_AllowGfxOff:
     case PHX_PPSMC_DisallowGfxOff:
     case PHX_PPSMC_EnableGfxImu:
+    case PHX_PPSMC_PowerDownVcn:   // build 48: VCN bring-up from phxctl (hack vcn, Victus 740M)
+    case PHX_PPSMC_PowerUpVcn:
+    case PHX_PPSMC_PowerDownJpeg:
+    case PHX_PPSMC_PowerUpJpeg:
         break;
     default:
         return kIOReturnNotPermitted;
