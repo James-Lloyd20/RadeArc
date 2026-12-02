@@ -22,6 +22,7 @@
 #include "nvrm_gpuva_abi.h"
 #include "phx_dcn_pipe.h"
 #include "phx_dcn_i2c.h"
+#include "phx_kcopy_abi.h"   // build 49: frames copied into the scan-out by the GPU (gpuCopy)
 
 void phxAgdcInstall();   // phxagdc.cpp: the AppleGraphicsDeviceControl that reports this panel (debug.phxagdc)
 void phxAgdcRemove();
@@ -96,6 +97,8 @@ class PhxAMDFB : public IOFramebuffer {
     // copied with plain stores stayed in the CPU cache: stripes), so the display pipe writes it with non-temporal stores.
     IOMemoryMap *fAliasMap = nullptr;
     uint64_t fAliasPhys = 0;   // system-RAM address of the scan-out behind fAliasMap (debug.phxfb_wbench)
+    uint64_t fAliasBarOff = 0; // the scan-out's offset in the carve-out (= in BAR0), once the alias matched the BAR
+    IOService *fBringup = nullptr;   // PhxBringup (the PCI child publishing phx-fb-phys): the GPU copies frames (gpuCopy)
     unsigned fAliasTries = 0;
     volatile UInt32 fAliasBusy = 0;
     struct Irq { IOFBInterruptProc proc = nullptr; OSObject *target = nullptr; void *ref = nullptr; };
@@ -466,11 +469,12 @@ public:
         if (!fAliasMap && fAliasTries < 3) {
             fAliasTries++;
             uint64_t fbPhys = 0, barOff = ~0ull;
+            IOService *bringup = nullptr;
             if (OSIterator *it = fPCI->getChildIterator(gIOServicePlane)) {
                 while (OSObject *o = it->getNextObject()) {
                     IORegistryEntry *e = OSDynamicCast(IORegistryEntry, o);
                     OSNumber *n = e ? OSDynamicCast(OSNumber, e->getProperty("phx-fb-phys")) : nullptr;
-                    if (n) { fbPhys = n->unsigned64BitValue(); break; }
+                    if (n) { fbPhys = n->unsigned64BitValue(); bringup = OSDynamicCast(IOService, e); break; }
                 }
                 it->release();
             }
@@ -493,7 +497,11 @@ public:
                 for (uint64_t w = 0; w < words; w += step, n++) { const uint32_t x = a[w], y = b[w]; same += x == y; nz += y != 0; }
                 PFBLOG("alias: scan-out at BAR offset 0x%llx = system RAM 0x%llx: %u of %u samples match the BAR (%u non-zero)",
                        barOff, phys, same, n, nz);
-                if (same == n && nz) { fAliasMap = m; fAliasPhys = phys; measureViews(); } else m->release();
+                if (same == n && nz) {
+                    fAliasMap = m; fAliasPhys = phys; fAliasBarOff = barOff;
+                    if (bringup && !fBringup) { bringup->retain(); fBringup = bringup; }
+                    measureViews();
+                } else m->release();
             } else {
                 PFBLOG("alias: carve-out 0x%llx, scan-out BAR offset 0x%llx: no system-RAM view, copying through the BAR", fbPhys, barOff);
             }
@@ -502,6 +510,19 @@ public:
         return fAliasMap;
     }
     void writeBench();
+    // build 49: the display pipe's frame, copied into the scan-out by the GPU (PhxBringup::kernelGpuCopy). Only once the
+    // carve-out alias matched the BAR, so the carve-out offset handed on is the one the panel scans.
+    IOReturn gpuCopy(PhxKCopyReq *r) {
+        if (!r || r->version != PHX_KCOPY_VERSION) return kIOReturnBadArgument;
+        r->status = PHX_KCOPY_ST_OFF;
+        if (!aliasMap() || !fBringup || !fRowBytes) return kIOReturnNotReady;
+        if (r->rows > fHeight || r->rowBytes > fRowBytes) { r->status = PHX_KCOPY_ST_BADARG; return kIOReturnBadArgument; }
+        r->dstOff = fAliasBarOff; r->dstPitch = fRowBytes;
+        const OSSymbol *s = OSSymbol::withCStringNoCopy(PHX_KCOPY_FN_GPU);
+        const IOReturn kr = s ? fBringup->callPlatformFunction(s, false, r, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
+        if (s) s->release();
+        return kr;
+    }
     // Once, right after the system-RAM view matched the BAR: time storing the same 1 MB (the top of the frame, read
     // through the system-RAM view, so the panel does not change) through each view, a few rounds each, best of each.
     // Thread context (the scan-out request), ~10-100 ms once. The result picks the view for debug.phxfb_alias=1.
@@ -538,6 +559,7 @@ public:
             r->width = fWidth; r->height = fHeight; r->pitch = fRowBytes;
             return kIOReturnSuccess;
         }
+        if (fn && fn->isEqualTo(PHX_KCOPY_FN_FB)) return gpuCopy((PhxKCopyReq *)p1);
         if (fn && fn->isEqualTo(NVRM_VRAM_FN_ALLOC)) return vramAlloc((NVRMVramRequest *)p1);
         if (fn && fn->isEqualTo(NVRM_VRAM_FN_FREE)) return vramFree((NVRMVramRequest *)p1);
         if (fn && (fn->isEqualTo(NVRM_GPUVA_FN_HANDLES) || fn->isEqualTo(NVRM_GPUVA_FN_ALLOC) || fn->isEqualTo(NVRM_GPUVA_FN_MAP) ||
@@ -746,6 +768,7 @@ void PhxAMDFB::stop(IOService *provider)
     gWbFb = nullptr;
     gPhxFrameAbs = 0;
     OSSafeReleaseNULL(fAliasMap);
+    OSSafeReleaseNULL(fBringup);
     OSSafeReleaseNULL(fSurfMap);
     OSSafeReleaseNULL(fVa);
     poolFree();

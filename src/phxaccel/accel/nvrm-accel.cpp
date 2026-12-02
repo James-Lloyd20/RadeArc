@@ -1028,6 +1028,15 @@ extern uint64_t gPhxVblLastAbs, gPhxFrameAbs;
 static uint64_t gIopLastAbs;
 static SInt64 gCntIopGap[4], gIopPhaseUsSum;
 static int gIopSse = 0;   // debug.nvaccel_iop_sse
+#ifdef PHX_FB
+// build 49: debug.nvaccel_iop_gpucopy = 1 has the GPU copy a frame into the scan-out (PhxAMDFB -> PhxBringup,
+// phx_kcopy_abi.h) instead of the CPU. Off by default until proven on hardware (hack gpucopy). The first frames and
+// every 4096th are checked against the source; a mismatch or a timeout turns it off again.
+#include "../../amd/phx_kcopy_abi.h"
+static int gIopGpu = 0;
+static SInt64 gCntIopGpu, gCntIopGpuFail, gCntIopGpuBad, gIopGpuUs, gIopGpuUsMax;
+static SInt32 gIopGpuLogs;
+#endif
 
 // One row of a copied frame in 64-byte steps: SSE4.1 streaming loads (movntdqa) and non-temporal stores (movntdq).
 // Some of WindowServer's display surfaces are write-combined, and plain loads read those at ~0.5 GB/s: a frame from
@@ -1189,6 +1198,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     if (!s && !ro) { OSAddAtomic64(1, &gCntIopEmpty); return kIOReturnSuccess; }
 
     const volatile unsigned int *src = nullptr; unsigned w = 0, h = 0, pitch = 0; bool fromRes = false, l10r = false;
+    IOMemoryDescriptor *srcMd = nullptr;   // the IOSurface's pages (wired by iopMapSurface): what the GPU copy reads
     NVResource *res = OSDynamicCast(NVResource, ro);
     NVVidMemory *vm = res ? nvres_vidmem(res) : nullptr;
     static SInt32 gIopK6Logs;
@@ -1234,7 +1244,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         if (!md) NVIOP_FAIL(kIOReturnNoMemory, "surface 0x%x has no memory descriptor", s->getSurfaceID());
         src = (const volatile unsigned int *)iopMapSurface(s->getSurfaceID(), md, H * P);
         if (!src) NVIOP_FAIL(kIOReturnVMError, "surface 0x%x would not prepare/map %llu bytes", s->getSurfaceID(), H * P);
-        w = (unsigned)W; h = (unsigned)H; pitch = (unsigned)P;
+        w = (unsigned)W; h = (unsigned)H; pitch = (unsigned)P; srcMd = md;
     } else {
         NVIOP_FAIL(kIOReturnUnsupported, "plane resource %p is not an NVResource with a CPU mapping, and there is no IOSurface", ro);
     }
@@ -1275,10 +1285,44 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     // Non-temporal stores (movnti, general registers only): the scan-out's system-RAM view (PhxFB) maps write-back
     // whatever cache mode it asks for, and plain stores left the frame in the CPU cache while the panel scanned the stale
     // DRAM under it, in stripes (2026-10-20). Through the BAR (uncached) they behave as plain stores.
-    const bool damaged = nvIopCopyDamage(head, src, spr, d, dpr, words, h, l10r) >= 0;
+    bool gpuDone = false;
+#ifdef PHX_FB
+    if (gIopGpu && srcMd && !l10r) {
+        PhxKCopyReq k; for (unsigned i = 0; i < sizeof k; i++) ((volatile unsigned char *)&k)[i] = 0;
+        k.version = PHX_KCOPY_VERSION; k.src = srcMd; k.srcOff = 0; k.srcPitch = pitch; k.rowBytes = words * 4; k.rows = h;
+        const OSSymbol *sym = OSSymbol::withCStringNoCopy(PHX_KCOPY_FN_FB);
+        const IOReturn kr = sym ? fb->callPlatformFunction(sym, false, &k, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
+        if (sym) sym->release();
+        if (kr == kIOReturnSuccess && k.status == PHX_KCOPY_ST_OK) {
+            const SInt64 g = OSAddAtomic64(1, &gCntIopGpu);
+            gIopGpuUs = (SInt64)k.gpuUs; if (gIopGpuUs > gIopGpuUsMax) gIopGpuUsMax = gIopGpuUs;
+            gpuDone = true;
+            if (g < 3 || (g & 0xfff) == 0) {   // the panel's pixels must be the source's: 64 points across the frame
+                unsigned bad = 0;
+                for (unsigned i = 0; i < 8; i++) for (unsigned j = 0; j < 8; j++) {
+                    const unsigned y = (h * (2 * i + 1)) / 16, x = (words * (2 * j + 1)) / 16;
+                    if (d[(unsigned long)y * dpr + x] != src[(unsigned long)y * spr + x]) bad++;
+                }
+                if (bad) {
+                    gIopGpu = 0; gpuDone = false; OSAddAtomic64(1, &gCntIopGpuBad);
+                    ALOG("iop: GPU copy #%lld: %u of 64 points differ from the source -- GPU copy OFF, the CPU copies", (long long)g + 1, bad);
+                } else if (gIopGpuLogs < 4) {
+                    OSIncrementAtomic(&gIopGpuLogs);
+                    ALOG("iop: GPU copy #%lld: %ux%u pitch %u -> %u in %llu us, 64 of 64 points match", (long long)g + 1, w, h, pitch, q.pitch, k.gpuUs);
+                }
+            }
+            if (gpuDone) nvIopShadowDrop(head);   // the CPU's shadow no longer says what the panel holds
+        } else {
+            OSAddAtomic64(1, &gCntIopGpuFail);
+            if (k.status == PHX_KCOPY_ST_TIMEOUT) gIopGpu = 0;
+            if (gIopGpuLogs < 8) { OSIncrementAtomic(&gIopGpuLogs); ALOG("iop: GPU copy refused (0x%x, status %u) -- the CPU copies this frame", (unsigned)kr, k.status); }
+        }
+    }
+#endif
+    const bool damaged = !gpuDone && nvIopCopyDamage(head, src, spr, d, dpr, words, h, l10r) >= 0;
     const bool wide = ((((uintptr_t)src | (uintptr_t)d) & 7) == 0) && !(spr & 1) && !(dpr & 1);
     const bool sse = gIopSse && ((((uintptr_t)src | (uintptr_t)d) & 15) == 0) && !(spr & 3) && !(dpr & 3);
-    for (unsigned y = 0; !damaged && y < h; y++) {
+    for (unsigned y = 0; !damaged && !gpuDone && y < h; y++) {
         const volatile unsigned int *sp = src + (unsigned long)y * spr;
         volatile unsigned int *dp = d + (unsigned long)y * dpr;
         unsigned x = 0;
@@ -1410,6 +1454,14 @@ static SInt64 gCntIopCopySkip;
 NVACCEL_CNT(nvaccel_iop_copy_skip,    gCntIopCopySkip,    "frames kept on the panel because the surface's newest pixels were not yet in system memory");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_bench, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopBench, 0, "1 = time a read-only pass over the next copied frame's source (nvaccel_iop_read_us)");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_sse, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopSse, 0, "1 = copy frames with SSE4.1 streaming loads (fast from write-combined surfaces), 0 = 8-byte loads (default until proven)");
+#ifdef PHX_FB
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_gpucopy, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopGpu, 0, "1 = the GPU copies each frame into the scan-out (build 49), 0 = the CPU (default)");
+NVACCEL_CNT(nvaccel_iop_gpu,          gCntIopGpu,         "frames the GPU copied into the scan-out");
+NVACCEL_CNT(nvaccel_iop_gpu_fail,     gCntIopGpuFail,     "frames the GPU copy refused (the CPU copied them)");
+NVACCEL_CNT(nvaccel_iop_gpu_bad,      gCntIopGpuBad,      "checked GPU copies whose pixels differed from the source (turns the GPU copy off)");
+NVACCEL_CNT(nvaccel_iop_gpu_us,       gIopGpuUs,          "microseconds the last GPU copy took, submission to fence");
+NVACCEL_CNT(nvaccel_iop_gpu_us_max,   gIopGpuUsMax,       "the slowest GPU copy, microseconds");
+#endif
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_damage, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopDamage, 0, "1 = store only the parts of a copied frame that changed (cached shadow per head), 0 = store every pixel");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_full, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopFull, 0, "1 = the next copied frame stores every pixel (repairs a panel written behind the shadow's back)");
 NVACCEL_CNT(nvaccel_iop_damage_bytes, gIopDamageBytes,    "bytes the last damage-only copy stored");
@@ -1578,6 +1630,11 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_damage_full); sysctl_register_oid(&sysctl__debug_nvaccel_iop_damage_busy);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_bench);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_read_us);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_sse);
+#ifdef PHX_FB
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_gpucopy);    sysctl_register_oid(&sysctl__debug_nvaccel_iop_gpu);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_gpu_fail);   sysctl_register_oid(&sysctl__debug_nvaccel_iop_gpu_bad);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_gpu_us);     sysctl_register_oid(&sysctl__debug_nvaccel_iop_gpu_us_max);
+#endif
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us);    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us_max);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us_sum);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_gap1);       sysctl_register_oid(&sysctl__debug_nvaccel_iop_gap2);

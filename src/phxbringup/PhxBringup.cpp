@@ -21,12 +21,14 @@
 #include <pexpert/pexpert.h>
 #include <sys/sysctl.h>
 #include <sys/proc.h>
+#include <kern/clock.h>
 
 #include "PhxNativeABI.h"
 #include "rdna3_chip_profile.h"
 #include "phx_dcn_i2c.h"
+#include "phx_kcopy_abi.h"   // build 49: kernelGpuCopy
 
-#define PHX_KEXT_BUILD 48u
+#define PHX_KEXT_BUILD 49u
 
 // debug.phxbos_flush: how a client's BOs are made coherent around each submission and each completed wait.
 // 2 = clflush every line (the bring-up way), 1 = clflushopt (the same lines, pipelined), 0 = none (the GPU maps system
@@ -224,8 +226,20 @@ public:
     IOReturn vmUnmap(uint32_t vmid, uint64_t va, uint64_t size);
     IOReturn gpuSubmit(uint32_t vmid, bool gfx, const uint64_t *ibVa, const uint32_t *ibDw, uint32_t n, uint64_t *seq);
     uint64_t gpuRetired() const;
+    // build 49: a frame copied into the scan-out by the GPU for PhxAMDFB (phx_kcopy_abi.h)
+    using IOService::callPlatformFunction;
+    IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) override;
+    IOReturn kernelGpuCopy(PhxKCopyReq *r);
 
 private:
+    IOReturn vmMapPhys(uint32_t vmid, uint64_t va, uint64_t phys, uint64_t size, uint64_t flags);
+    // kernelGpuCopy's own GPU context: one IB page, the scan-out (mapped once), the source frame (mapped per call)
+    IOLock *kcLock{nullptr};
+    uint32_t kcCtx{0};
+    IOBufferMemoryDescriptor *kcIb{nullptr};
+    uint64_t kcDstOff{~0ull}, kcDstLen{0};
+    bool kcBroken{false};
+    uint32_t kcLogs{0};
     uint32_t rreg(uint32_t reg) const;
     void wreg(uint32_t reg, uint32_t value) const;
     uint32_t smuPoll() const;
@@ -445,6 +459,7 @@ bool PhxBringup::start(IOService *provider) {
     doorbellMap = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
     smuLock = IOLockAlloc();
     gpuLock = IOLockAlloc();
+    kcLock = IOLockAlloc();
     uint32_t dbg = 0;
     debug = PE_parse_boot_argn("phxdebug", &dbg, sizeof(dbg)) && dbg == 1;
     p2OptIn = PE_parse_boot_argn("-phxp2", &dummy, sizeof(dummy));
@@ -531,6 +546,18 @@ void PhxBringup::stop(IOService *provider) {
         sysBuf = nullptr;
     }
     gq[0].ready = gq[1].ready = false;
+    if (kcLock) IOLockLock(kcLock);
+    kcBroken = true;   // no copy past this point
+    if (kcIb) {
+        kcIb->complete();
+        OSSafeReleaseNULL(kcIb);
+    }
+    kcCtx = 0;
+    if (kcLock) {
+        IOLockUnlock(kcLock);
+        IOLockFree(kcLock);
+        kcLock = nullptr;
+    }
     for (VmCtx &c : vm) {
         for (IOBufferMemoryDescriptor *b : c.chunk)
             if (b)
@@ -1152,6 +1179,170 @@ IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, 
     IOLockUnlock(gpuLock);
     *seqOut = seq;
     return kIOReturnSuccess;
+}
+
+// ---- build 49: frames copied into the scan-out by the GPU (phx_kcopy_abi.h) -------------------------------------
+// The display pipe copied each finished frame IOSurface -> scan-out with the CPU: ~8.6 ms per 1080p frame at ~100
+// frames/s, 99 % of WindowServer's CPU during a YouTube video (hack wsprof, Victus 740M, 2026-12-03). Here the gfx queue
+// copies it with CP DMA_DATA in a context of the kernel's own. Its page tables hold only: the IB page (read-only), the
+// scan-out (the carve-out range PhxAMDFB names, nothing else of it), and the source frame (read-only, re-mapped on every
+// call). A wrong packet can therefore only ever write the scan-out.
+static constexpr uint64_t kKcIbVa = 0x40000000ull, kKcDstVa = 0x80000000ull, kKcSrcVa = 0x100000000ull;
+static constexpr uint32_t kKcIbBytes = 64u << 10;
+static constexpr uint64_t kKcMaxBytes = 64ull << 20;   // the VA gaps above; a 4K frame is 33 MB
+static constexpr uint32_t kKcChunk = 16u << 20;        // BYTE_COUNT is 26 bits; 16 MiB per packet
+
+IOReturn PhxBringup::vmMapPhys(uint32_t handle, uint64_t va, uint64_t phys, uint64_t size, uint64_t flags) {
+    if (!vmCtx(handle))
+        return kIOReturnNotReady;
+    VmCtx &c = vm[handle - 1];
+    IOReturn r = kIOReturnSuccess;
+    IOLockLock(gpuLock);
+    for (uint64_t p = 0; p < size; p += 4096) {
+        uint64_t *pte = vmPte(c, va + p, true);
+        if (!pte) {
+            r = kIOReturnNoMemory;
+            break;
+        }
+        *pte = ((phys + p) & kPtAddrMask) | flags;
+        flushLine(pte);
+    }
+    if (c.hw)
+        vmFlushTlb(c.hw);
+    IOLockUnlock(gpuLock);
+    return r;
+}
+
+IOReturn PhxBringup::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) {
+    if (fn && fn->isEqualTo(PHX_KCOPY_FN_GPU))
+        return kernelGpuCopy(static_cast<PhxKCopyReq *>(p1));
+    return IOService::callPlatformFunction(fn, wait, p1, p2, p3, p4);
+}
+
+IOReturn PhxBringup::kernelGpuCopy(PhxKCopyReq *r) {
+    if (!r || r->version != PHX_KCOPY_VERSION)
+        return kIOReturnBadArgument;
+    r->status = PHX_KCOPY_ST_OFF;
+    r->gpuUs = 0;
+    IOMemoryDescriptor *src = static_cast<IOMemoryDescriptor *>(r->src);
+    if (kcBroken || !kcLock || !gpuReady() || !fbPhys || !fbSize || !src)
+        return kIOReturnNotReady;
+    if (!r->rows || !r->rowBytes || (r->rowBytes & 3) || (r->srcPitch & 3) || (r->dstPitch & 3) || (r->srcOff & 3) ||
+        r->rowBytes > r->srcPitch || r->rowBytes > r->dstPitch) {
+        r->status = PHX_KCOPY_ST_BADARG;
+        return kIOReturnBadArgument;
+    }
+    const uint64_t srcBytes = static_cast<uint64_t>(r->srcPitch) * (r->rows - 1) + r->rowBytes;
+    const uint64_t dstBytes = static_cast<uint64_t>(r->dstPitch) * (r->rows - 1) + r->rowBytes;
+    const bool linear = r->srcPitch == r->dstPitch;   // one run (padding included) instead of a packet per row
+    const uint32_t packets = linear ? static_cast<uint32_t>((srcBytes + kKcChunk - 1) / kKcChunk) : r->rows;
+    if (srcBytes > kKcMaxBytes || dstBytes > kKcMaxBytes || r->srcOff + srcBytes > src->getLength() ||
+        r->dstOff > fbSize || dstBytes > fbSize - r->dstOff || packets * 7u > kKcIbBytes / 4) {
+        r->status = PHX_KCOPY_ST_BADARG;
+        return kIOReturnBadArgument;
+    }
+    IOLockLock(kcLock);
+    IOReturn ret = kIOReturnSuccess;
+    if (!kcBroken && !kcCtx) {   // first call: the context and its IB page
+        kcCtx = vmidAlloc();
+        if (kcCtx)
+            kcIb = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, kKcIbBytes, 4096);
+        if (kcIb && kcIb->prepare() != kIOReturnSuccess)
+            OSSafeReleaseNULL(kcIb);
+        if (!kcIb || vmMap(kcCtx, kKcIbVa, kcIb, 0, kKcIbBytes, false) != kIOReturnSuccess) {
+            kcBroken = true;   // not retried: the CPU copies every frame, as before
+            IOLog("PhxBringup: GPU frame copy unavailable (context %u, IB %p)\n", kcCtx, kcIb);
+        }
+    }
+    if (kcBroken) {
+        IOLockUnlock(kcLock);
+        return kIOReturnNotReady;
+    }
+    // the scan-out: system-page PTEs (as every mapping here) at the carve-out's own physical address, which PhxAMDFB
+    // checked against the BAR before naming it (aliasMap); mapped once, again only if the scan-out moves
+    const uint64_t dMap = r->dstOff & ~4095ull, dLen = ((r->dstOff + dstBytes + 4095) & ~4095ull) - dMap;
+    if (dMap != kcDstOff || dLen != kcDstLen) {
+        kcDstOff = ~0ull;
+        if (vmMapPhys(kcCtx, kKcDstVa, fbPhys + dMap, dLen, kPteSysFlags) != kIOReturnSuccess) {
+            IOLockUnlock(kcLock);
+            r->status = PHX_KCOPY_ST_MAP;
+            return kIOReturnNoMemory;
+        }
+        kcDstOff = dMap;
+        kcDstLen = dLen;
+    }
+    // the source frame, read-only; the caller keeps it wired until this returns
+    const uint64_t sMap = r->srcOff & ~4095ull;
+    if (vmMap(kcCtx, kKcSrcVa, src, sMap, r->srcOff + srcBytes - sMap, false) != kIOReturnSuccess) {
+        IOLockUnlock(kcLock);
+        r->status = PHX_KCOPY_ST_MAP;
+        return kIOReturnNoMemory;
+    }
+    // DMA_DATA (PM4 type 3, opcode 0x50), as Mesa's radv_cs_emit_cp_dma on GFX9+: SRC_SEL and DST_SEL 3 (TC_L2), ME;
+    // BYTE_COUNT in COMMAND [25:0]. CP_SYNC on the last packet holds the CP until the copy is done, so gpuSubmit's
+    // RELEASE_MEM (GL2 writeback, then the fence) comes after the pixels are in memory.
+    uint32_t *ib = static_cast<uint32_t *>(kcIb->getBytesNoCopy());
+    uint32_t n = 0;
+    const uint64_t s0 = kKcSrcVa + (r->srcOff - sMap), d0 = kKcDstVa + (r->dstOff - dMap);
+    for (uint32_t i = 0; i < packets; i++) {
+        uint64_t s, d;
+        uint32_t bytes;
+        if (linear) {
+            s = s0 + static_cast<uint64_t>(i) * kKcChunk;
+            d = d0 + static_cast<uint64_t>(i) * kKcChunk;
+            bytes = static_cast<uint32_t>(srcBytes - static_cast<uint64_t>(i) * kKcChunk < kKcChunk
+                                              ? srcBytes - static_cast<uint64_t>(i) * kKcChunk : kKcChunk);
+        } else {
+            s = s0 + static_cast<uint64_t>(i) * r->srcPitch;
+            d = d0 + static_cast<uint64_t>(i) * r->dstPitch;
+            bytes = r->rowBytes;
+        }
+        ib[n++] = 0xC0055000u;                                                   // PACKET3(DMA_DATA, 5)
+        ib[n++] = (3u << 20) | (3u << 29) | (i + 1 == packets ? (1u << 31) : 0u);   // DST/SRC_SEL TC_L2, CP_SYNC last
+        ib[n++] = static_cast<uint32_t>(s);
+        ib[n++] = static_cast<uint32_t>(s >> 32);
+        ib[n++] = static_cast<uint32_t>(d);
+        ib[n++] = static_cast<uint32_t>(d >> 32);
+        ib[n++] = bytes;
+    }
+    __asm__ __volatile__("mfence" ::: "memory");   // the IB page is snooped system memory: in memory before the doorbell
+    const uint64_t ibVa = kKcIbVa;
+    const uint32_t ibDw = n;
+    uint64_t seq = 0;
+    const uint64_t t0 = mach_absolute_time();
+    ret = gpuSubmit(kcCtx, true, &ibVa, &ibDw, 1, &seq);
+    if (ret != kIOReturnSuccess) {
+        IOLockUnlock(kcLock);
+        r->status = PHX_KCOPY_ST_SUBMIT;
+        return ret;
+    }
+    // this queue's own fence (gpuRetired would also wait for older work on the other queue): spin ~2 ms, then sleep,
+    // 200 ms in all
+    const GpuQueue &q = gq[1].ready ? gq[1] : gq[0];
+    bool done = false;
+    for (int i = 0; i < 200 && !(done = queueFence(q) >= seq); i++)
+        IODelay(10);
+    for (int i = 0; i < 200 && !done; i++) {
+        IOSleep(1);
+        done = queueFence(q) >= seq;
+    }
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+    r->gpuUs = ns / 1000;
+    if (!done) {
+        kcBroken = true;
+        r->status = PHX_KCOPY_ST_TIMEOUT;
+        ret = kIOReturnTimeout;
+        IOLog("PhxBringup: GPU frame copy: fence %llu not back after %llu us -- path off for this boot\n", seq, r->gpuUs);
+    } else {
+        r->status = PHX_KCOPY_ST_OK;
+        if (kcLogs < 4 || (kcLogs & 0x3fff) == 0)
+            IOLog("PhxBringup: GPU frame copy #%u: %u rows x %u B (%s, %u packets) in %llu us\n", kcLogs + 1, r->rows,
+                  r->rowBytes, linear ? "one run" : "per row", packets, r->gpuUs);
+        kcLogs++;
+    }
+    IOLockUnlock(kcLock);
+    return ret;
 }
 
 IOReturn PhxBringup::doorbellWrite(uint64_t byteOff, uint64_t value) {
