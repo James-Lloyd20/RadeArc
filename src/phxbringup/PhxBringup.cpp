@@ -26,7 +26,7 @@
 #include "rdna3_chip_profile.h"
 #include "phx_dcn_i2c.h"
 
-#define PHX_KEXT_BUILD 46u
+#define PHX_KEXT_BUILD 47u
 
 // debug.phxbos_flush: how a client's BOs are made coherent around each submission and each completed wait.
 // 2 = clflush every line (the bring-up way), 1 = clflushopt (the same lines, pipelined), 0 = none (the GPU maps system
@@ -155,9 +155,11 @@ static uint32_t gbAddrConfigBeforeBringup(rdna3::PhxChip c) { return c == rdna3:
 
 // Pools reported to RADV. E1 backs every BO with system memory, so these are budgets, not hardware:
 // BAR0 is 256 MiB on this machine, the UMA carve-out 6 GiB.
-static constexpr uint64_t kVisTotal = 256ull << 20;
+// build 47: 1 GiB (was 256 MiB). WindowServer hit the 256 MiB wall with a 4K video wallpaper + App Store + Safari:
+// "colour image: VRAM full" -> "Failed to allocate MTLTexture" ~26/s, then CoreDisplay abort (Victus 740M, 2026-12-02).
+static constexpr uint64_t kVisTotal = 1024ull << 20;
 static constexpr uint64_t kHiTotal = 1536ull << 20;
-static constexpr uint64_t kGttCap = 512ull << 20;
+static constexpr uint64_t kGttCap = 1024ull << 20;   // build 47: was 512 MiB
 static constexpr uint64_t kGttMaxBo = 256ull << 20;
 static constexpr uint64_t kHostMaxBo = 1024ull << 20;   // one host import
 // host imports per client: debug.phxbo_host_cap_mb (default 8 GiB). WindowServer imports its IOSurfaces this way; the
