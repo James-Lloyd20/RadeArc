@@ -1,0 +1,55 @@
+name: Build NVMTL plugin
+
+# The Metal plugin (NVMTLDriver.bundle) is not built in this repository: the package takes it from a luuumi-dev/nullarc
+# release. This job rebuilds that release's plugin binary from the release tag's source with the patches in
+# patches/nvmtl, so a fix can ship without waiting for a nullarc release. The unpatched build is compared with the
+# released binary first, to show the source is what the release was built from.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: nullarc release tag
+        default: v0.4.0-alpha
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    env:
+      TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+    - uses: actions/checkout@v4
+    - name: Sources
+      run: |
+        git clone -q --depth 1 --branch "$TAG" https://github.com/luuumi-dev/nullarc.git nullarc
+        git clone -q --depth 1 --branch v1.4.309 https://github.com/KhronosGroup/Vulkan-Headers.git vkh
+        echo "nullarc $TAG = $(git -C nullarc rev-parse HEAD)"
+    - name: Unpatched build against the released binary
+      run: |
+        sh nullarc/src/nmplugin/build.sh "$PWD/vkh/include"
+        mv nullarc/src/nmplugin/NVMTLDriver.new orig
+        gh release download "$TAG" -R luuumi-dev/nullarc -p 'nullarc-*.zip' -D rel
+        unzip -q rel/*.zip -d rel/x
+        R=$(find rel/x -path '*NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver' | head -1)
+        test -n "$R"
+        nm -gjU orig | sort > s_orig; nm -gjU "$R" | sort > s_rel
+        echo "defined symbols: unpatched build $(wc -l < s_orig), release $(wc -l < s_rel), only in build $(comm -23 s_orig s_rel | wc -l), only in release $(comm -13 s_orig s_rel | wc -l)" | tee cmp.txt
+        comm -3 s_orig s_rel | head -40 | tee -a cmp.txt
+        cp "$R" released
+    - name: Patched build
+      run: |
+        for p in patches/nvmtl/*.patch; do git -C nullarc apply --verbose "$PWD/$p"; done
+        sh nullarc/src/nmplugin/build.sh "$PWD/vkh/include"
+        mkdir out
+        cp nullarc/src/nmplugin/NVMTLDriver.new out/NVMTLDriver
+        strings out/NVMTLDriver | grep -c 'STORE FAILED'
+        cp cmp.txt out/
+        { echo "nullarc $TAG $(git -C nullarc rev-parse HEAD)"; echo "patches: $(ls patches/nvmtl | tr '\n' ' ')"; echo "RadeArc $(git rev-parse HEAD)"; } > out/BUILD.txt
+        (cd out && shasum -a 256 NVMTLDriver)
+    - uses: actions/upload-artifact@v4
+      with:
+        name: nvmtl
+        path: out
