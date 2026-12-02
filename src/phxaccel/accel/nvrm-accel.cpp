@@ -1030,10 +1030,29 @@ static SInt64 gCntIopGap[4], gIopPhaseUsSum;
 static int gIopSse = 0;   // debug.nvaccel_iop_sse
 #ifdef PHX_FB
 // build 49: debug.nvaccel_iop_gpucopy = 1 has the GPU copy a frame into the scan-out (PhxAMDFB -> PhxBringup,
-// phx_kcopy_abi.h) instead of the CPU. Off by default until proven on hardware (hack gpucopy). The first frames and
-// every 4096th are checked against the source; a mismatch or a timeout turns it off again.
+// phx_kcopy_abi.h) instead of the CPU. The first frames and every 4096th are checked against the source; a mismatch or
+// a timeout turns it off again. build 50: on from the first frame (proven on the Victus 740M, 2026-12-03: 629 frames,
+// 0 refused, 0 mismatched), unless NVRAM phx-gpucopy=0 (`hack gpucopy tat`) or the boot-arg -phxcpucopy.
 #include "../../amd/phx_kcopy_abi.h"
-static int gIopGpu = 0;
+static int gIopGpu = 1;
+static bool gIopGpuChecked;
+static void nvIopGpuDefault()
+{
+    gIopGpuChecked = true;
+    char arg[8];
+    bool off = PE_parse_boot_argn("-phxcpucopy", arg, sizeof arg);
+    if (IORegistryEntry *opts = IORegistryEntry::fromPath("/options", gIODTPlane)) {
+        if (OSObject *o = opts->copyProperty("phx-gpucopy")) {
+            const OSData *d = OSDynamicCast(OSData, o);
+            const OSString *s = OSDynamicCast(OSString, o);
+            off |= (d && d->getLength() && ((const char *)d->getBytesNoCopy())[0] == '0') || (s && s->isEqualTo("0"));
+            o->release();
+        }
+        opts->release();
+    }
+    if (off) gIopGpu = 0;
+    ALOG("iop: GPU copy %s", off ? "OFF (NVRAM phx-gpucopy=0 or -phxcpucopy): the CPU copies frames" : "ON from the first frame");
+}
 static SInt64 gCntIopGpu, gCntIopGpuFail, gCntIopGpuBad, gIopGpuUs, gIopGpuUsMax;
 static SInt32 gIopGpuLogs;
 #endif
@@ -1287,6 +1306,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     // DRAM under it, in stripes (2026-10-20). Through the BAR (uncached) they behave as plain stores.
     bool gpuDone = false;
 #ifdef PHX_FB
+    if (!gIopGpuChecked) nvIopGpuDefault();   // once, at the first frame (a race only repeats the same read)
     if (gIopGpu && srcMd && !l10r) {
         PhxKCopyReq k; for (unsigned i = 0; i < sizeof k; i++) ((volatile unsigned char *)&k)[i] = 0;
         k.version = PHX_KCOPY_VERSION; k.src = srcMd; k.srcOff = 0; k.srcPitch = pitch; k.rowBytes = words * 4; k.rows = h;
@@ -1455,7 +1475,7 @@ NVACCEL_CNT(nvaccel_iop_copy_skip,    gCntIopCopySkip,    "frames kept on the pa
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_bench, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopBench, 0, "1 = time a read-only pass over the next copied frame's source (nvaccel_iop_read_us)");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_sse, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopSse, 0, "1 = copy frames with SSE4.1 streaming loads (fast from write-combined surfaces), 0 = 8-byte loads (default until proven)");
 #ifdef PHX_FB
-SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_gpucopy, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopGpu, 0, "1 = the GPU copies each frame into the scan-out (build 49), 0 = the CPU (default)");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_gpucopy, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopGpu, 0, "1 = the GPU copies each frame into the scan-out (default since build 50), 0 = the CPU");
 NVACCEL_CNT(nvaccel_iop_gpu,          gCntIopGpu,         "frames the GPU copied into the scan-out");
 NVACCEL_CNT(nvaccel_iop_gpu_fail,     gCntIopGpuFail,     "frames the GPU copy refused (the CPU copied them)");
 NVACCEL_CNT(nvaccel_iop_gpu_bad,      gCntIopGpuBad,      "checked GPU copies whose pixels differed from the source (turns the GPU copy off)");
