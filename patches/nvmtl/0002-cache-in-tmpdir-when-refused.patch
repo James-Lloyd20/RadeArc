@@ -1,0 +1,65 @@
+diff --git a/src/nmplugin/NVMTLLibraryLoad.m b/src/nmplugin/NVMTLLibraryLoad.m
+index 8b63271..e1aec4d 100644
+--- a/src/nmplugin/NVMTLLibraryLoad.m
++++ b/src/nmplugin/NVMTLLibraryLoad.m
+@@ -145,8 +145,22 @@ static int nvmtl_xlate_ready(void) {
+ 
+ static _Atomic unsigned long gAirHit, gAirMiss, gAirStored;
+ 
++// Set when a cache store is refused (EPERM/EACCES) although the folder passed the probe: from then on this process
++// caches under its own TMPDIR. Safari's GPU process did exactly that (RadeArc, Victus 740M, 2026-12-03).
++static _Atomic int gCacheInTmp;
++static NSString *nvmtl_tmp_cache_dir(NSString *leaf) {
++    NSString *d = [NSTemporaryDirectory() stringByAppendingPathComponent:[@"nvmtl" stringByAppendingPathComponent:leaf]];
++    [[NSFileManager defaultManager] createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil];
++    return d;
++}
++
+ static NSString *nvmtl_aircache_dir(void) {
+     static NSString *dir; static dispatch_once_t once;
++    if (atomic_load(&gCacheInTmp)) {
++        static NSString *t; static dispatch_once_t tonce;
++        dispatch_once(&tonce, ^{ t = nvmtl_tmp_cache_dir(@"aircache"); });
++        return t;
++    }
+     dispatch_once(&once, ^{
+         const char *e = getenv("NVMTL_AIRCACHE");
+         if (e) { dir = @(e); return; }
+@@ -315,7 +329,24 @@ static BOOL nvmtl_cache_write(NSData *d, NSString *path) {
+         if (rename(tmp.fileSystemRepresentation, path.fileSystemRepresentation) == 0) return YES;
+         unlink(tmp.fileSystemRepresentation);
+     }
+-    return [d writeToFile:path options:0 error:nil];
++    if ([d writeToFile:path options:0 error:nil]) return YES;
++    const int e = errno;
++    if ((e == EPERM || e == EACCES) && !atomic_exchange(&gCacheInTmp, 1)) {
++        // once per process: does a probe in the same folder pass now? yes = the sandbox refuses these names; no = the
++        // folder was writable when the probe ran and is not any more
++        NSString *dir = path.stringByDeletingLastPathComponent;
++        NSString *probe = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@".probe-%d", getpid()]];
++        const BOOL pok = [[NSData data] writeToFile:probe options:0 error:nil];
++        if (pok) unlink(probe.fileSystemRepresentation);
++        nvlog("cache: store refused in %s (%s), a probe there now %s - caching in %s from here on", dir.UTF8String,
++              strerror(e), pok ? "passes" : "fails too", nvmtl_tmp_cache_dir(@"").UTF8String);
++    }
++    if (!atomic_load(&gCacheInTmp)) { errno = e; return NO; }
++    NSString *leaf = [path.stringByDeletingLastPathComponent.lastPathComponent isEqualToString:@"spvcache"] ? @"spvcache" : @"aircache";
++    NSString *alt = [nvmtl_tmp_cache_dir(leaf) stringByAppendingPathComponent:path.lastPathComponent];
++    if ([alt isEqualToString:path]) { errno = e; return NO; }
++    if ([d writeToFile:alt options:0 error:nil]) return YES;
++    return NO;
+ }
+ // A cache entry's name carries the build of the translator that made it, so after a driver update none of the older
+ // entries can ever be found again: they are dead weight, and the first login after an update pays to translate
+@@ -360,6 +391,11 @@ static void nvmtl_spvcache_drop_stale(const char *dirc) {
+ }
+ static NSString *nvmtl_spvcache_dir(void) {
+     static NSString *dir; static dispatch_once_t once;
++    if (atomic_load(&gCacheInTmp)) {
++        static NSString *t; static dispatch_once_t tonce;
++        dispatch_once(&tonce, ^{ t = nvmtl_tmp_cache_dir(@"spvcache"); });
++        return t;
++    }
+     dispatch_once(&once, ^{
+         NSString *beside = [[nvmtl_aircache_dir() stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"spvcache"];
+         NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:@"nvmtl/spvcache"];
