@@ -49,6 +49,7 @@ jobs:
         mkdir out
         cp nullarc/src/nmplugin/NVMTLDriver.new out/NVMTLDriver
         strings out/NVMTLDriver | grep -c 'STORE FAILED'
+        strings out/NVMTLDriver | grep -c 'phxdec:'   # 0003: the VCN decoder hook is in
         cp cmp.txt out/
         { echo "nullarc $TAG $(git -C nullarc rev-parse HEAD)"; echo "patches: $(ls patches/nvmtl | tr '\n' ' ')"; echo "RadeArc $(git rev-parse HEAD)"; } > out/BUILD.txt
         (cd out && shasum -a 256 NVMTLDriver)

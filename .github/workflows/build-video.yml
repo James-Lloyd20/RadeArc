@@ -1,0 +1,41 @@
+name: Build VCN video decoder
+
+# The VCN user-space stack (QiRanChenk/nullarc "vcn" branch, video/): Mesa RADV with Vulkan Video, FFmpeg n7.1 and the
+# VideoToolbox decoder libphxdec_hevc.dylib. Built from a pinned commit; the Mac only installs the result
+# (tools/mac/vcn.sh in the Hackintosh repo). Kernel half: PhxBringup build 51 (build-kexts.yml).
+on:
+  push:
+    paths: [ '.github/workflows/build-video.yml' ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    env:
+      SRC: QiRanChenk/nullarc
+      SHA: 96b2f8fffa3c80ad2e9bb926635c147d5c322174
+    steps:
+    - name: Source
+      run: |
+        git init -q src && git -C src remote add origin "https://github.com/$SRC.git"
+        git -C src fetch -q --depth 1 origin "$SHA" && git -C src checkout -q FETCH_HEAD
+        test "$(git -C src rev-parse HEAD)" = "$SHA"
+    - name: Build (Mesa, FFmpeg, decoder)
+      run: WORK="$PWD/work" OUT="$PWD/out" bash src/video/build.sh
+    - name: Package
+      run: |
+        cp -R src/video/vcn src/video/install.sh src/video/vtcheck.sh out/
+        # the firmware install.sh would fetch on the Mac, pinned the same way (linux-firmware f30df53, md5 from install.sh)
+        FW_URL=$(sed -n "s/^FW_URL=//p" src/video/install.sh); FW_MD5=$(sed -n "s/^FW_MD5=//p" src/video/install.sh)
+        curl -fsL --retry 3 -o out/vcn_4_0_2.bin "$FW_URL"
+        test "$(md5 -q out/vcn_4_0_2.bin)" = "$FW_MD5"
+        python3 out/vcn/vcn_phx_gen.py && ls -la out/vcn/vcn   # vcn_up.sh data: the Mac then needs no Python
+        { echo "$SRC $SHA"; echo "runner $(sw_vers -productVersion) $(xcrun clang --version | head -1)"; } > out/BUILD.txt
+        (cd out && find . -type f -name '*.dylib' -o -type f -name vtdec_test | sort | xargs shasum -a 256 | tee SHA256.txt)
+    - uses: actions/upload-artifact@v4
+      with:
+        name: video
+        path: out
