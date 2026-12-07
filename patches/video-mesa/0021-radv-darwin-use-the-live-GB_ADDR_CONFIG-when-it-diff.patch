@@ -1,0 +1,70 @@
+From d46f919e7d4632604e3635d54b8aa1d1e53d08a8 Mon Sep 17 00:00:00 2001
+From: "RadeArc (Victus 740M)" <noreply@example.invalid>
+Date: Mon, 7 Dec 2026 13:01:49 +0700
+Subject: [PATCH] radv/darwin: use the live GB_ADDR_CONFIG when it differs from
+ the canned device
+
+A Radeon 740M (Phoenix2, 1002:1901) reads GB_ADDR_CONFIG 0x142; the canned phoenix
+(780M) has 0x242. The handshake refused the device (-ENODEV), so the VCN decoder never
+got a Vulkan device and every VideoToolbox session fell back to software. Take the
+live value for AMDGPU_INFO_DEV_INFO and READ_MMR_REG instead: VCN is programmed with
+it (UVD_GFX10_ADDR_CONFIG), and the surfaces RADV lays out must match.
+---
+ src/amd/common/darwin/ac_darwin_drm.c | 23 ++++++++++++++++++-----
+ 1 file changed, 18 insertions(+), 5 deletions(-)
+
+diff --git a/src/amd/common/darwin/ac_darwin_drm.c b/src/amd/common/darwin/ac_darwin_drm.c
+index 573e0de..48f8d66 100644
+--- a/src/amd/common/darwin/ac_darwin_drm.c
++++ b/src/amd/common/darwin/ac_darwin_drm.c
+@@ -158,6 +158,11 @@ acd_backend_wait_seq(void *ctx, uint64_t seq, uint64_t rel_ns, bool *busy, uint6
+    return r;
+ }
+ 
++/* The live GB_ADDR_CONFIG when it differs from the canned device's (0: use the canned value). A Radeon 740M (Phoenix2,
++ * 1002:1901) reads 0x142, the canned phoenix (780M) has 0x242: one packer fewer. VCN is programmed with the live value
++ * (UVD_GFX10_ADDR_CONFIG), so the surfaces RADV lays out for it must use the same one. */
++static uint32_t g_live_gb_addr_config;
++
+ static bool
+ env_is_1(const char *name)
+ {
+@@ -204,11 +209,14 @@ acd_native_handshake(struct acd_kext *kext, const struct amdgpu_device *canned,
+          return r;
+       }
+    }
+-   if (gb != acd_canned_gb_addr_config(canned) && !env_is_1("RADV_DARWIN_ALLOW_ADDRCFG")) {
+-      fprintf(stderr, "radv-darwin: live GB_ADDR_CONFIG 0x%08x != canned %s 0x%08x (set "
+-                      "RADV_DARWIN_ALLOW_ADDRCFG=1 to override)\n",
+-              gb, canned->name, acd_canned_gb_addr_config(canned));
+-      return -ENODEV;
++   if (gb != acd_canned_gb_addr_config(canned)) {
++      static bool said;
++      if (!said) {
++         said = true;
++         fprintf(stderr, "radv-darwin: live GB_ADDR_CONFIG 0x%08x != canned %s 0x%08x: using the live value\n", gb,
++                 canned->name, acd_canned_gb_addr_config(canned));
++      }
++      g_live_gb_addr_config = gb;
+    }
+ 
+    /* The canned VA ranges must lie inside the kernel's. */
+@@ -574,10 +582,15 @@ acd_info(struct acd_device *dev, const struct drm_amdgpu_info *info)
+    case AMDGPU_INFO_READ_MMR_REG:
+       info_read_mmr_reg(d, info->read_mmr_reg.dword_offset, info->read_mmr_reg.count,
+                         info->read_mmr_reg.instance, out);
++      if (g_live_gb_addr_config && info->read_mmr_reg.dword_offset <= ACD_GB_ADDR_CONFIG_REG &&
++          ACD_GB_ADDR_CONFIG_REG - info->read_mmr_reg.dword_offset < info->read_mmr_reg.count)
++         ((uint32_t *)out)[ACD_GB_ADDR_CONFIG_REG - info->read_mmr_reg.dword_offset] = g_live_gb_addr_config;
+       return 0;
+    case AMDGPU_INFO_DEV_INFO: {
+       struct drm_amdgpu_info_device *di = out;
+       *di = d->dev;
++      if (g_live_gb_addr_config)
++         di->gb_addr_cfg = g_live_gb_addr_config;
+       if (!strcmp(d->name, "phoenix"))
+          di->device_id = 0x1900; /* Hawk Point 780M; same gfx1103 silicon as the canned 0x15bf */
+       return 0;
+-- 
+2.56.1.windows.2
+

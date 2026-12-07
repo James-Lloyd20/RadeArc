@@ -5,7 +5,7 @@ name: Build VCN video decoder
 # (tools/mac/vcn.sh in the Hackintosh repo). Kernel half: PhxBringup build 51 (build-kexts.yml).
 on:
   push:
-    paths: [ '.github/workflows/build-video.yml' ]
+    paths: [ '.github/workflows/build-video.yml', 'patches/video-mesa/**' ]
   workflow_dispatch:
 
 permissions:
@@ -18,11 +18,16 @@ jobs:
       SRC: QiRanChenk/nullarc
       SHA: 96b2f8fffa3c80ad2e9bb926635c147d5c322174
     steps:
+    - uses: actions/checkout@v4
+      with:
+        path: radearc
     - name: Source
       run: |
         git init -q src && git -C src remote add origin "https://github.com/$SRC.git"
         git -C src fetch -q --depth 1 origin "$SHA" && git -C src checkout -q FETCH_HEAD
         test "$(git -C src rev-parse HEAD)" = "$SHA"
+        # our Mesa patches after the branch's 0001-0020 (0021: the live GB_ADDR_CONFIG, Radeon 740M)
+        cp radearc/patches/video-mesa/*.patch src/video/mesa/patches/ && ls src/video/mesa/patches | tail -3
     - name: Build (Mesa, FFmpeg, decoder)
       run: WORK="$PWD/work" OUT="$PWD/out" bash src/video/build.sh
     - name: Package
@@ -33,7 +38,7 @@ jobs:
         curl -fsL --retry 3 -o out/vcn_4_0_2.bin "$FW_URL"
         test "$(md5 -q out/vcn_4_0_2.bin)" = "$FW_MD5"
         python3 out/vcn/vcn_phx_gen.py && ls -la out/vcn/vcn   # vcn_up.sh data: the Mac then needs no Python
-        { echo "$SRC $SHA"; echo "runner $(sw_vers -productVersion) $(xcrun clang --version | head -1)"; } > out/BUILD.txt
+        { echo "$SRC $SHA"; echo "RadeArc $(git -C radearc rev-parse HEAD), mesa patches: $(ls radearc/patches/video-mesa | tr '\n' ' ')"; echo "runner $(sw_vers -productVersion) $(xcrun clang --version | head -1)"; } > out/BUILD.txt
         (cd out && find . -type f -name '*.dylib' -o -type f -name vtdec_test | sort | xargs shasum -a 256 | tee SHA256.txt)
     - uses: actions/upload-artifact@v4
       with:
