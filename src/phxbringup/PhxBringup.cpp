@@ -328,8 +328,6 @@ public:
     IOReturn gpuSubmitVcn(uint32_t vmid, const uint64_t *ibVa, const uint32_t *ibDw, uint32_t n, uint64_t *seq);
     bool vcnSubmitReady() const;
     bool vcnPowered() const { return mmio && rreg(kVcnPowerStatus) != 0xFFFFFFFFu; }
-    const phx_topology *capturedTopology() const { return topology; }
-    IOReturn setPowerState(unsigned long ordinal, IOService *whichDevice) override;
     // build 49: a frame copied into the scan-out by the GPU for PhxAMDFB (phx_kcopy_abi.h)
     using IOService::callPlatformFunction;
     IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) override;
@@ -3364,6 +3362,27 @@ IOReturn IOAccelPhxNativeClient::doWaitSeq(IOExternalMethodArguments *a) {
         uint64_t timeout = a->scalarInput[1];
         if (timeout > PHXN_WAIT_CAP_NS)
             timeout = PHXN_WAIT_CAP_NS;
+        const uint32_t qm = qUsed ? qUsed : 7u;
+        uint64_t retired = owner->gpuRetiredMask(qm);
+        // There is no fence interrupt: the wait polls. Two 50 us spins catch a job that is all but done, then the
+        // thread sleeps debug.phx_wait_us (default 250) between polls. It used to spin for the whole first millisecond
+        // and then sleep 1 ms a time: a fifth of a core in WindowServer alone while a video played (2026-11-25).
+        const uint64_t tw0 = mach_absolute_time();
+        for (uint64_t waited = 0, polls = 0; retired < target && waited < timeout; polls++) {
+            const int us = gWaitUs;
+            if (polls < 2 || us <= 0) {
+                IODelay(50);
+            } else if (gWaitLock) {
+                uint64_t dl;
+                clock_interval_to_deadline(static_cast<uint32_t>(us > 2000 ? 2000 : us), kMicrosecondScale, &dl);
+                IOLockLock(gWaitLock);
+                IOLockSleepDeadline(gWaitLock, &gWaitEvent, *reinterpret_cast<AbsoluteTime *>(&dl), THREAD_UNINT);
+                IOLockUnlock(gWaitLock);
+            } else {
+                IOSleep(1);
+            }
+            absolutetime_to_nanoseconds(mach_absolute_time() - tw0, &waited);
+            retired = owner->gpuRetiredMask(qm);
         }
         if (retired >= target) {
             // drop CPU cache lines so the CPU sees what the GPU wrote; under the lock, as another thread of the same
