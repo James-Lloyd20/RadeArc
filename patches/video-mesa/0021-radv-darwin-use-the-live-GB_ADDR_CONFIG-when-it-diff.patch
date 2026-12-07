@@ -1,4 +1,4 @@
-From d46f919e7d4632604e3635d54b8aa1d1e53d08a8 Mon Sep 17 00:00:00 2001
+From a7f79b9561eae926d7785e686ec7facad36e2fa1 Mon Sep 17 00:00:00 2001
 From: "RadeArc (Victus 740M)" <noreply@example.invalid>
 Date: Mon, 7 Dec 2026 13:01:49 +0700
 Subject: [PATCH] radv/darwin: use the live GB_ADDR_CONFIG when it differs from
@@ -6,15 +6,16 @@ Subject: [PATCH] radv/darwin: use the live GB_ADDR_CONFIG when it differs from
 
 A Radeon 740M (Phoenix2, 1002:1901) reads GB_ADDR_CONFIG 0x142; the canned phoenix
 (780M) has 0x242. The handshake refused the device (-ENODEV), so the VCN decoder never
-got a Vulkan device and every VideoToolbox session fell back to software. Take the
-live value for AMDGPU_INFO_DEV_INFO and READ_MMR_REG instead: VCN is programmed with
-it (UVD_GFX10_ADDR_CONFIG), and the surfaces RADV lays out must match.
+got a Vulkan device and every VideoToolbox session fell back to software. Answer the
+READ_MMR_REG query for it (ac_drm reads 0x263e into gb_addr_cfg) with the live value
+instead: VCN is programmed with it (UVD_GFX10_ADDR_CONFIG), and the surfaces RADV lays
+out must match.
 ---
- src/amd/common/darwin/ac_darwin_drm.c | 23 ++++++++++++++++++-----
- 1 file changed, 18 insertions(+), 5 deletions(-)
+ src/amd/common/darwin/ac_darwin_drm.c | 21 ++++++++++++++++-----
+ 1 file changed, 16 insertions(+), 5 deletions(-)
 
 diff --git a/src/amd/common/darwin/ac_darwin_drm.c b/src/amd/common/darwin/ac_darwin_drm.c
-index 573e0de..48f8d66 100644
+index 573e0de..fd53fad 100644
 --- a/src/amd/common/darwin/ac_darwin_drm.c
 +++ b/src/amd/common/darwin/ac_darwin_drm.c
 @@ -158,6 +158,11 @@ acd_backend_wait_seq(void *ctx, uint64_t seq, uint64_t rel_ns, bool *busy, uint6
@@ -49,7 +50,7 @@ index 573e0de..48f8d66 100644
     }
  
     /* The canned VA ranges must lie inside the kernel's. */
-@@ -574,10 +582,15 @@ acd_info(struct acd_device *dev, const struct drm_amdgpu_info *info)
+@@ -574,6 +582,9 @@ acd_info(struct acd_device *dev, const struct drm_amdgpu_info *info)
     case AMDGPU_INFO_READ_MMR_REG:
        info_read_mmr_reg(d, info->read_mmr_reg.dword_offset, info->read_mmr_reg.count,
                          info->read_mmr_reg.instance, out);
@@ -59,12 +60,6 @@ index 573e0de..48f8d66 100644
        return 0;
     case AMDGPU_INFO_DEV_INFO: {
        struct drm_amdgpu_info_device *di = out;
-       *di = d->dev;
-+      if (g_live_gb_addr_config)
-+         di->gb_addr_cfg = g_live_gb_addr_config;
-       if (!strcmp(d->name, "phoenix"))
-          di->device_id = 0x1900; /* Hawk Point 780M; same gfx1103 silicon as the canned 0x15bf */
-       return 0;
 -- 
 2.56.1.windows.2
 

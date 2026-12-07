@@ -29,7 +29,10 @@ jobs:
         # our Mesa patches after the branch's 0001-0020 (0021: the live GB_ADDR_CONFIG, Radeon 740M)
         cp radearc/patches/video-mesa/*.patch src/video/mesa/patches/ && ls src/video/mesa/patches | tail -3
     - name: Build (Mesa, FFmpeg, decoder)
-      run: WORK="$PWD/work" OUT="$PWD/out" bash src/video/build.sh
+      # build.sh sends ninja's output to /dev/null: on a failure, show the compiler errors
+      run: |
+        WORK="$PWD/work" OUT="$PWD/out" bash src/video/build.sh ||
+          { ninja -C work/mesa/build-vcn 2>&1 | grep -B3 -A8 -E 'error:|FAILED' | head -80; exit 1; }
     - name: Package
       run: |
         cp -R src/video/vcn src/video/install.sh src/video/vtcheck.sh out/
