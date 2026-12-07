@@ -28,7 +28,7 @@
 #include "phx_dcn_i2c.h"
 #include "phx_kcopy_abi.h"   // build 49: kernelGpuCopy
 
-#define PHX_KEXT_BUILD 49u
+#define PHX_KEXT_BUILD 51u
 
 // debug.phxbos_flush: how a client's BOs are made coherent around each submission and each completed wait.
 // 2 = clflush every line (the bring-up way), 1 = clflushopt (the same lines, pipelined), 0 = none (the GPU maps system
@@ -137,6 +137,95 @@ static void notePeak(volatile UInt32 *peak, UInt32 v) {
     while (v > old && !OSCompareAndSwap(old, v, peak))
         old = *peak;
 }
+// VCN 4.0.2 (video decode). debug.phxvcn=1 adopts the VCN0 unified ring a user-space bring-up left running (ring and
+// fence in VRAM: the fence page follows the 4 KiB ring), 2 runs a ring test from the kext, 0 forgets the ring.
+// debug.phxmmvm=1 turns MMHUB VM translation on with the values Linux programs on this chip (the firmware leaves MMHUB
+// physical-only, MX_L1_TLB_CNTL 0x501), so that VCN can reach a client's virtual addresses: contexts 8..15 get the same
+// page-table roots as the GC hub when vmBind lends a VMID. 0 puts the firmware values back. Ported from Vermilion's
+// phx_vcn_mmhub.cpp (MIT); MMHUB 3.0.1 has the register offsets of MMHUB 3.0.0, VCN 4.0.2 those of VCN 4.0.0.
+class PhxBringup;
+static PhxBringup *gPhx;
+static constexpr uint32_t kVcnPowerStatus = 0x7e02, kVcnStatus = 0x7f43, kVcnRbBaseLo = 0x7eea, kVcnRbBaseHi = 0x7eeb,
+                          kVcnRbSize = 0x7eec, kVcnRbEnable = 0x7e85, kVcnRbRptr = 0x7eac, kVcnRbWptr = 0x7ead;
+static constexpr uint32_t kVcnRingDw = 0x400;
+static constexpr uint32_t kMmL2Cntl = 0x1A700, kMmL2Cntl2 = 0x1A701, kMmL2Cntl3 = 0x1A702, kMmL2Status = 0x1A703,
+                          kMmFaultCntl2 = 0x1A709, kMmFaultStatus = 0x1A70C, kMmFaultAddrLo = 0x1A70D, kMmFaultAddrHi = 0x1A70E,
+                          kMmFaultDefLo = 0x1A70F, kMmFaultDefHi = 0x1A710, kMmIdApLowLo = 0x1A712, kMmL2Cntl4 = 0x1A718,
+                          kMmBankSel = 0x1A71B, kMmL2Cntl5 = 0x1A71E, kMmCtx0Cntl = 0x1A740, kMmEng0Sem = 0x1A751,
+                          kMmEng17Sem = 0x1A762, kMmEng17Req = 0x1A774, kMmEng17Ack = 0x1A786, kMmEng0RangeLo = 0x1A787,
+                          kMmCtx0BaseLo = 0x1A7AB, kMmCtx0StartLo = 0x1A7CB, kMmCtx0EndLo = 0x1A7EB, kMmSysapDefLsb = 0x1A8D8,
+                          kMmSysapDefMsb = 0x1A8D9, kMmMxL1TlbCntl = 0x1A8F3;
+static int gVcnOn = 0, gMmvmOn = 0;
+static uint32_t gVcnWptr, gVcnTestsOk, gVcnTestsFail, gVcnLastUs, gVcnLastErr;
+static IOLock *gVcnLock;
+static uint32_t gMmvmSaved[10], gMmvmBad, gMmvmFlushTimeouts, gMmvmFlushMaxUs, gMmvmFlushes;
+static uint32_t gMmvmFlushSkipped;
+// debug.phx_mmflush_all=1: MMHUB is invalidated with every GC invalidation again (builds 38 to 45)
+static int gMmFlushAll = 0;
+SYSCTL_INT(_debug, OID_AUTO, phx_mmflush_all, CTLFLAG_RW | CTLFLAG_LOCKED, &gMmFlushAll, 0,
+           "1: invalidate MMHUB for every context, not only those VCN has run in");
+static IOBufferMemoryDescriptor *gMmDummy;
+static volatile SInt64 gVcnSubmits;
+static uint64_t gVcnSubAbs[64];                     // when each VCN ring entry was queued
+static volatile SInt32 gVcnStuck, gVcnStuckCount;   // a VCN job older than 2 s: it stops holding the GFX waits back
+// A VCN submission whose fence never appeared although the ring went idle (RPTR == WPTR): seen twice on 2026-11-25
+// about a minute into an AV1 stream. The queue is then taken as finished up to gVcnForced, so the client's wait ends
+// and decoding goes on, instead of the queue being marked stuck for good.
+static uint64_t gVcnForced, gVcnLostSeq;
+static uint32_t gVcnLostFence, gVcnLostFences, gVcnLostAgeMs;
+static uint32_t gVcnMaxPendMs;   // the longest a VCN submission was seen unfinished
+// debug.phx_faultdef (default 1): when the gfx queue is adopted, the GFX hub gets what Linux gives it
+// (gfxhub_v3_0_3_init_system_aperture_regs + set_fault_enable_default): a wired, zeroed 4 KiB system page as
+// GCVM_L2_PROTECTION_FAULT_DEFAULT_ADDR and the eleven *_ENABLE_DEFAULT bits. The bring-up leaves FAULT_CNTL at 0x2:
+// an access that faults in a user VMID is then redirected nowhere and never completes, which stops the whole GFX
+// engine (2026-11-25: one client's unmapped IB froze WindowServer behind it; Vermilion b126 saw the same on Navi 31).
+// debug.phx_gcfault_stat shows the registers and the last fault.
+static constexpr uint32_t kRegFaultCntl = 0x2824, kRegFaultStatus = 0x2828, kRegFaultAddrLo = 0x2829, kRegFaultAddrHi = 0x282A,
+                          kRegFaultDefLo = 0x282B, kRegFaultDefHi = 0x282C;
+static constexpr uint32_t kFaultEnableDefault = 0x00001FFCu;
+static int gFaultDef = 1;
+// debug.phx_wait_us: how long a WAITSEQ sleeps between two looks at the fences (0 = spin, the old first millisecond)
+static int gWaitUs = 250;
+static IOLock *gWaitLock;
+static char gWaitEvent;
+SYSCTL_INT(_debug, OID_AUTO, phx_wait_us, CTLFLAG_RW | CTLFLAG_LOCKED, &gWaitUs, 0,
+           "microseconds a fence wait sleeps between polls (0: spin 50 us at a time)");
+// GC TLB invalidation (engine 17): how often the ack bit was already set when the request was written, how often it
+// did not come within the bound, and the longest wait
+static volatile SInt32 gInvCount, gInvStaleAck, gInvTimeouts, gRingFlushes;
+// debug.phx_ringflush (default 1): compute submissions flush their VMID in the ring when its tables changed
+static int gRingFlush = 1;
+SYSCTL_INT(_debug, OID_AUTO, phx_ringflush, CTLFLAG_RW | CTLFLAG_LOCKED, &gRingFlush, 0,
+           "1: in-ring VM flush on the compute queue (gfx_v11_0_ring_emit_vm_flush)");
+static uint32_t gInvMaxUs;
+static IOBufferMemoryDescriptor *gFaultPage;
+static uint32_t gFaultDefApplied;
+SYSCTL_INT(_debug, OID_AUTO, phx_faultdef, CTLFLAG_RW | CTLFLAG_LOCKED, &gFaultDef, 0,
+           "1: give the GFX hub a protection-fault default page when the gfx queue is adopted");
+// debug.phx_vmwalk: the kext's own page-table walk for (debug.phx_vmwalk_vmid, debug.phx_vmwalk_va), next to what the
+// hub has for that VMID: tells a missing mapping (software) from a translation the hardware does not see
+static int gWalkVmid = 0;
+static SInt64 gWalkVa = 0;
+SYSCTL_INT(_debug, OID_AUTO, phx_vmwalk_vmid, CTLFLAG_RW | CTLFLAG_LOCKED, &gWalkVmid, 0, "hardware VMID for debug.phx_vmwalk");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_vmwalk_va, CTLFLAG_RW | CTLFLAG_LOCKED, &gWalkVa, "GPU VA for debug.phx_vmwalk");
+static int phxVmWalkSysctl SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_debug, OID_AUTO, phx_vmwalk, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, phxVmWalkSysctl, "A",
+            "page-table walk of debug.phx_vmwalk_va in the context bound to debug.phx_vmwalk_vmid");
+static int phxGcFaultStatSysctl SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_debug, OID_AUTO, phx_gcfault_stat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, phxGcFaultStatSysctl, "A",
+            "GFX hub protection fault registers");
+static int phxVcnSysctl SYSCTL_HANDLER_ARGS;
+static int phxVcnStatSysctl SYSCTL_HANDLER_ARGS;
+static int phxMmvmSysctl SYSCTL_HANDLER_ARGS;
+static int phxMmvmStatSysctl SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_debug, OID_AUTO, phxvcn, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, phxVcnSysctl, "I",
+            "1 adopts the VCN0 ring a user-space bring-up left running, 2 runs a ring test, 0 forgets it");
+SYSCTL_PROC(_debug, OID_AUTO, phxvcn_stat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, phxVcnStatSysctl, "A",
+            "VCN0 ring state");
+SYSCTL_PROC(_debug, OID_AUTO, phxmmvm, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, phxMmvmSysctl, "I",
+            "1 turns MMHUB VM translation on for VCN, 0 restores the firmware's physical-only mode");
+SYSCTL_PROC(_debug, OID_AUTO, phxmmvm_stat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, phxMmvmStatSysctl, "A",
+            "MMHUB VM state (never reads the semaphore registers)");
 static volatile UInt32 gSysctlUp;
 
 // psp_gfx_rb_frame (64 B) — the ring entry the PSP reads. Only 5 fields are set; the rest stay zero
@@ -188,7 +277,7 @@ public:
     void releaseSession();
     IOReturn readRegs(uint32_t first, uint32_t count, uint32_t *out);
     IOReturn vramRead(uint32_t byteOff, uint32_t count, uint32_t *out);
-    IOReturn writeReg(uint32_t reg, uint32_t value, uint32_t *readback);
+    IOReturn writeReg(uint32_t reg, uint32_t value, uint32_t *readback, bool noReadback = false);
     // The monitor's EDID over DDC1 (phx_dcn_i2c.h). Thread context only (polls with IODelay, every wait bounded).
     IOReturn readEdid(uint8_t out[256], uint32_t *len, uint32_t *result);
     IOReturn vramWrite(uint32_t byteOff, uint32_t value);
@@ -225,7 +314,22 @@ public:
     IOReturn vmMap(uint32_t vmid, uint64_t va, IOMemoryDescriptor *md, uint64_t off, uint64_t size, bool writable = true);
     IOReturn vmUnmap(uint32_t vmid, uint64_t va, uint64_t size);
     IOReturn gpuSubmit(uint32_t vmid, bool gfx, const uint64_t *ibVa, const uint32_t *ibDw, uint32_t n, uint64_t *seq);
-    uint64_t gpuRetired() const;
+    uint64_t gpuRetired() const { return gpuRetiredMask(7); }
+    // the same over a subset of the queues (bit 0 compute, 1 gfx, 2 VCN): a client waits only on queues it used, so
+    // a slow video job no longer holds WindowServer's waits back
+    uint64_t gpuRetiredMask(uint32_t qmask) const;
+    void faultDefaultOn();
+    int gcFaultStat(char *b, size_t n);
+    int vmWalk(char *b, size_t n);
+    int vcnCtl(int v);
+    int vcnStat(char *b, size_t n);
+    int mmvmCtl(int v);
+    int mmvmStat(char *b, size_t n);
+    IOReturn gpuSubmitVcn(uint32_t vmid, const uint64_t *ibVa, const uint32_t *ibDw, uint32_t n, uint64_t *seq);
+    bool vcnSubmitReady() const;
+    bool vcnPowered() const { return mmio && rreg(kVcnPowerStatus) != 0xFFFFFFFFu; }
+    const phx_topology *capturedTopology() const { return topology; }
+    IOReturn setPowerState(unsigned long ordinal, IOService *whichDevice) override;
     // build 49: a frame copied into the scan-out by the GPU for PhxAMDFB (phx_kcopy_abi.h)
     using IOService::callPlatformFunction;
     IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) override;
@@ -246,6 +350,8 @@ private:
     bool pspWaitTos(uint32_t timeoutMs) const;
     IOReturn pspRunCmd(uint32_t cmdId, const uint32_t *unionWords, uint32_t nWords, uint64_t out[4]);
     void hdpFlush() const;
+    void mmhubFlush(uint32_t vmid) const;
+    void vcnForget();
     void readFbLayout();
     void identifyChip();
     void clearRing();
@@ -282,14 +388,22 @@ private:
     // the queues; each queue's fence holds the last sequence it finished, and fseq/fend keep its outstanding
     // submissions in order (sequence, ring position after it).
     struct GpuQueue {
-        bool ready, gfx;
+        bool ready, gfx, vcn;
         uint32_t ringOff, ringDw, wbOff, fenceOff;
         uint64_t dbByte, wptr, doneEnd;
         uint64_t fseq[64], fend[64];
         volatile uint32_t head, tail;
+        // compute queue: the context and table generation each hardware VMID last ran with on this queue; a
+        // submission that finds them changed flushes the VMID in the ring first (gpuSubmit)
+        uint32_t seenCtx[8], seenGen[8];
     };
-    GpuQueue gq[2]{};
+    GpuQueue gq[3]{};   // compute, gfx, VCN0 (unified ring)
     uint64_t gSeq{0};
+    // The newest sequence whose queue entry is in place. gpuRetiredMask reads without the lock and used to start from
+    // gSeq, which a submitter raises before it writes the entry and moves the tail: a wait that polled in between
+    // saw empty queues and reported the new sequence as retired. The client then took the job for finished while it
+    // had not started (video: FFmpeg reused the bitstream and command buffers of a queued decode; build 47).
+    volatile uint64_t gSeqPub{0};
     uint64_t queueFence(const GpuQueue &q) const;
     IOLock *gpuLock{nullptr};
     // One GPUVM context (page tables) per client, and the eight hardware VMIDs lent to contexts at submission time,
@@ -306,6 +420,8 @@ private:
         uint32_t pages, used;
         bool busy;
         uint32_t hw;                      // the hardware VMID pointed at these tables, 0 = none
+        uint32_t gen;                     // bumped whenever the tables or the VMID binding change (in-ring flush)
+        bool usedVcn;                     // has submitted to VCN since it was bound: only then MMHUB needs its flushes
     };
     static constexpr uint32_t kMaxCtx = 96;
     VmCtx vm[kMaxCtx]{};
@@ -399,6 +515,7 @@ private:
     bool sessionClaimed{false};
     uint32_t vmid{0};        // this client's GPUVM context, taken on its first GPU mapping or submission
     uint64_t lastSeq{0};     // its newest submission: the context is released only once the GPU is past it
+    uint32_t qUsed{0};       // queues it has submitted to (gpuRetiredMask bits): its waits look at these only
     bool ensureVmid() { return vmid || (vmid = owner->vmidAlloc()) != 0; }
     Bo *bos{nullptr};      // PHXN_MAX_BOS entries, index = handle
     Map *maps{nullptr};    // kMaxMaps entries
@@ -514,6 +631,7 @@ void PhxBringup::stop(IOService *provider) {
         pmJoined = false;
     }
     if (gSysctlUp) {
+        gPhx = nullptr;
         sysctl_unregister_oid(&sysctl__debug_phxbos_flush);
         sysctl_unregister_oid(&sysctl__debug_phxbos_flush_bytes);
         sysctl_unregister_oid(&sysctl__debug_phxbo_handles_full);
@@ -534,6 +652,18 @@ void PhxBringup::stop(IOService *provider) {
         sysctl_unregister_oid(&sysctl__debug_phxbo_host_wire_err_ro);
         sysctl_unregister_oid(&sysctl__debug_phxbo_host_wire_err);
         sysctl_unregister_oid(&sysctl__debug_phxbo_host_readonly);
+        sysctl_unregister_oid(&sysctl__debug_phx_mmflush_all);
+        sysctl_unregister_oid(&sysctl__debug_phx_wait_us);
+        sysctl_unregister_oid(&sysctl__debug_phx_ringflush);
+        sysctl_unregister_oid(&sysctl__debug_phx_vmwalk_vmid);
+        sysctl_unregister_oid(&sysctl__debug_phx_vmwalk_va);
+        sysctl_unregister_oid(&sysctl__debug_phx_vmwalk);
+        sysctl_unregister_oid(&sysctl__debug_phx_faultdef);
+        sysctl_unregister_oid(&sysctl__debug_phx_gcfault_stat);
+        sysctl_unregister_oid(&sysctl__debug_phxvcn);
+        sysctl_unregister_oid(&sysctl__debug_phxvcn_stat);
+        sysctl_unregister_oid(&sysctl__debug_phxmmvm);
+        sysctl_unregister_oid(&sysctl__debug_phxmmvm_stat);
         gSysctlUp = 0;
     }
     clearRing();
@@ -545,7 +675,7 @@ void PhxBringup::stop(IOService *provider) {
         sysBuf->release();
         sysBuf = nullptr;
     }
-    gq[0].ready = gq[1].ready = false;
+    gq[0].ready = gq[1].ready = gq[2].ready = false;
     if (kcLock) IOLockLock(kcLock);
     kcBroken = true;   // no copy past this point
     if (kcIb) {
@@ -741,14 +871,17 @@ IOReturn PhxBringup::vramRead(uint32_t byteOff, uint32_t count, uint32_t *out) {
 }
 
 // Write one MMIO dword (bring-up experimentation; root + phxdebug only). Returns the readback.
-IOReturn PhxBringup::writeReg(uint32_t reg, uint32_t value, uint32_t *readback) {
+IOReturn PhxBringup::writeReg(uint32_t reg, uint32_t value, uint32_t *readback, bool noReadback) {
     if (!mmio)
         return kIOReturnNotReady;
     if ((static_cast<uint64_t>(reg) + 1) * 4 > mmio->getLength())
         return kIOReturnBadArgument;
     wreg(reg, value);
     __asm__ __volatile__("mfence" ::: "memory");
-    *readback = rreg(reg);
+    // The read-back is wrong for registers whose index moves on every access (DCN's VPG_GENERIC_PACKET_DATA, LUT and
+    // coefficient RAM data, DC_I2C_DATA): it shifted the following writes, and an AVI InfoFrame replayed that way came
+    // out scrambled (a monitor that checks it blanked). A third input of 1 skips it.
+    *readback = noReadback ? 0 : rreg(reg);
     return kIOReturnSuccess;
 }
 
@@ -830,6 +963,7 @@ static constexpr uint64_t kPtAddrMask = 0x0000FFFFFFFFF000ull;
 // invalidation engine 17
 static constexpr uint32_t kRegCtx0Cntl = 0x28E8, kRegCtx0BaseLo = 0x2953, kRegCtx0StartLo = 0x2973, kRegCtx0EndLo = 0x2993;
 static constexpr uint32_t kRegInvEng17Req = 0x291C, kRegInvEng17Ack = 0x292E;
+static constexpr uint32_t kRegInvEng1Req = 0x290C, kRegInvEng1Ack = 0x291E;   // engine 1: the compute queue's own
 
 static inline void flushLine(const volatile void *p) {
     __asm__ __volatile__("clflush (%0)" ::"r"(p) : "memory");
@@ -887,9 +1021,49 @@ uint64_t *PhxBringup::vmPte(VmCtx &c, uint64_t va, bool alloc) {
 
 void PhxBringup::vmFlushTlb(uint32_t vmid) const {
     __asm__ __volatile__("mfence" ::: "memory");
+    if (rreg(kRegInvEng17Ack) & (1u << vmid))
+        OSIncrementAtomic(&gInvStaleAck);
     wreg(kRegInvEng17Req, 0x00F80000u | (1u << vmid) | 1u);
-    for (int i = 0; i < 1000 && !(rreg(kRegInvEng17Ack) & (1u << vmid)); i++)
+    // up to 100 ms (was 1 ms, and a missing ack went unnoticed): a submission must not run on stale translations
+    uint32_t us = 0;
+    while (!(rreg(kRegInvEng17Ack) & (1u << vmid))) {
+        if (us >= 100000) { OSIncrementAtomic(&gInvTimeouts); break; }
+        IODelay(us < 1000 ? 1 : 10);
+        us += us < 1000 ? 1 : 10;
+    }
+    OSIncrementAtomic(&gInvCount);
+    if (us > gInvMaxUs)
+        gInvMaxUs = us;
+    // MMHUB holds translations only for contexts VCN has run in. Every map and unmap of every process used to
+    // invalidate it too (several thousand times a minute, most of them WindowServer's), next to a running decode.
+    if (gMmvmOn && vmid >= kFirstUserVmid && vmid < kFirstUserVmid + kNumUserVmids) {
+        const uint32_t h = hwv[vmid - kFirstUserVmid].ctx;
+        if (gMmFlushAll || (h && vm[h - 1].usedVcn))
+            mmhubFlush(vmid);
+        else
+            gMmvmFlushSkipped++;
+    }
+}
+
+// gmc_v11_0_flush_gpu_tlb on MMHUB (engine 17, with its semaphore: a read that returns 1 takes it)
+void PhxBringup::mmhubFlush(uint32_t vmid) const {
+    uint32_t us = 0;
+    while (!(rreg(kMmEng17Sem) & 1)) {
+        if (++us > 100000) { gMmvmFlushTimeouts++; return; }
         IODelay(1);
+    }
+    wreg(kMmEng17Req, 0x00F80000u | (1u << vmid));
+    uint32_t t = 0;
+    while (!(rreg(kMmEng17Ack) & (1u << vmid))) {
+        if (++t > 100000) { gMmvmFlushTimeouts++; break; }
+        IODelay(1);
+    }
+    wreg(kMmEng17Sem, 0);
+    wreg(kMmBankSel, rreg(kMmBankSel) | 1u << 25);
+    (void)rreg(kMmBankSel);
+    gMmvmFlushes++;
+    if (t > gMmvmFlushMaxUs)
+        gMmvmFlushMaxUs = t;
 }
 
 // Takes a free context: empty tables (root only), no hardware VMID until its first submission. Returns its handle,
@@ -955,6 +1129,8 @@ uint32_t PhxBringup::vmBind(uint32_t handle) {
     h.lastUse = now;
     const uint32_t vmid = kFirstUserVmid + static_cast<uint32_t>(pick);
     c.hw = vmid;
+    c.gen++;
+    c.usedVcn = false;
     wreg(kRegCtx0BaseLo + 2 * vmid, static_cast<uint32_t>(c.phys | 3));
     wreg(kRegCtx0BaseLo + 2 * vmid + 1, static_cast<uint32_t>(c.phys >> 32));
     wreg(kRegCtx0Cntl + vmid, 0x01fffe07);
@@ -962,6 +1138,16 @@ uint32_t PhxBringup::vmBind(uint32_t handle) {
     wreg(kRegCtx0StartLo + 2 * vmid + 1, 0);
     wreg(kRegCtx0EndLo + 2 * vmid, 0xffffffff);
     wreg(kRegCtx0EndLo + 2 * vmid + 1, 0xf);
+    if (gMmvmOn) {   // the same tables for VCN on MMHUB
+        wreg(kMmCtx0BaseLo + 2 * vmid, static_cast<uint32_t>(c.phys | 1));
+        wreg(kMmCtx0BaseLo + 2 * vmid + 1, static_cast<uint32_t>(c.phys >> 32));
+        wreg(kMmCtx0StartLo + 2 * vmid, 0);
+        wreg(kMmCtx0StartLo + 2 * vmid + 1, 0);
+        wreg(kMmCtx0EndLo + 2 * vmid, 0xffffffff);
+        wreg(kMmCtx0EndLo + 2 * vmid + 1, 0xf);
+        wreg(kMmCtx0Cntl + vmid, 0x01fffe07);
+        mmhubFlush(vmid);   // whatever the VMID's last owner left there
+    }
     vmFlushTlb(vmid);
     return vmid;
 }
@@ -1005,6 +1191,8 @@ IOReturn PhxBringup::adoptQueue(const uint64_t in[6]) {
     IOLockLock(gpuLock);
     GpuQueue &q = gq[qi];
     bzero(&q, sizeof(q));
+    if (qi == 0)
+        vcnForget();   // a fresh bring-up: VCN and the MMHUB translation setup are gone
     q.gfx = qi == 1;
     q.ringOff = static_cast<uint32_t>(ringOff);
     q.ringDw = static_cast<uint32_t>(ringDw);
@@ -1017,6 +1205,8 @@ IOReturn PhxBringup::adoptQueue(const uint64_t in[6]) {
     fence[1] = static_cast<uint32_t>(gSeq >> 32);
     hdpFlush();
     q.ready = true;
+    if (qi == 1 && gFaultDef)
+        faultDefaultOn();
     IOLockUnlock(gpuLock);
     IOLog("PhxBringup: adopted %s queue ring=+0x%llx (%llu dw) wptr=%llu doorbell=+0x%llx\n",
           qi ? "gfx" : "compute", ringOff, ringDw, wptr, dbByte);
@@ -1053,6 +1243,7 @@ IOReturn PhxBringup::vmMap(uint32_t handle, uint64_t va, IOMemoryDescriptor *md,
         *pte = (pa & kPtAddrMask) | flags;
         flushLine(pte);
     }
+    c.gen++;
     if (c.hw)   // an unbound context is flushed when it is next bound
         vmFlushTlb(c.hw);
     IOLockUnlock(gpuLock);
@@ -1071,6 +1262,7 @@ IOReturn PhxBringup::vmUnmap(uint32_t handle, uint64_t va, uint64_t size) {
             flushLine(pte);
         }
     }
+    c.gen++;
     if (c.hw)
         vmFlushTlb(c.hw);
     IOLockUnlock(gpuLock);
@@ -1084,19 +1276,55 @@ void PhxBringup::ringPut(GpuQueue &q, uint32_t idx, uint32_t value) {
 
 uint64_t PhxBringup::queueFence(const GpuQueue &q) const {
     const volatile uint32_t *f = reinterpret_cast<const volatile uint32_t *>(fbAper->getVirtualAddress() + q.fenceOff);
+    if (q.vcn) {   // VCN_ENC_CMD_FENCE writes the low 32 bits of the sequence only
+        const uint64_t cur = gSeq;
+        uint64_t v = (cur & ~0xFFFFFFFFull) | f[0];
+        if (v > cur)
+            v -= 1ull << 32;
+        return v > gVcnForced ? v : gVcnForced;
+    }
     return static_cast<uint64_t>(f[0]) | (static_cast<uint64_t>(f[1]) << 32);
 }
 
 // Everything up to the returned sequence has finished: the oldest submission still running on any queue, minus one.
 // Lock-free reader: an entry is written before `tail` moves past it.
-uint64_t PhxBringup::gpuRetired() const {
-    uint64_t r = gSeq;
-    for (const GpuQueue &q : gq) {
-        if (!q.ready)
+uint64_t PhxBringup::gpuRetiredMask(uint32_t qmask) const {
+    uint64_t r = gSeqPub;   // read before the queues: every entry up to it is visible below
+    for (uint32_t qi = 0; qi < 3; qi++) {
+        const GpuQueue &q = gq[qi];
+        if (!q.ready || !(qmask & (1u << qi)))
             continue;
         const uint64_t done = queueFence(q);
         const uint32_t tail = q.tail;
         for (uint32_t i = q.head; i != tail; i++) {
+            if (q.fseq[i & 63] > done && q.vcn) {
+                uint64_t ns;
+                absolutetime_to_nanoseconds(mach_absolute_time() - gVcnSubAbs[i & 63], &ns);
+                // the ring has been consumed but the fence did not move: the fence write was lost, not the job
+                if (ns > 500000000ull && rreg(kVcnRbRptr) == static_cast<uint32_t>(q.wptr & (q.ringDw - 1)) &&
+                    rreg(kVcnRbWptr) == static_cast<uint32_t>(q.wptr & (q.ringDw - 1))) {
+                    const uint64_t last = q.fseq[(tail - 1) & 63];
+                    if (last > gVcnForced) {
+                        gVcnLostSeq = q.fseq[i & 63];
+                        gVcnLostFence = static_cast<uint32_t>(done);
+                        gVcnLostAgeMs = static_cast<uint32_t>(ns / 1000000);
+                        gVcnLostFences++;
+                        gVcnForced = last;
+                    }
+                    gVcnStuck = 0;
+                    break;   // everything on this queue counts as finished
+                }
+                // a hung VCN must not stall the GFX waits: past 2 s the entry stops counting
+                if (gVcnStuck)
+                    break;
+                if (ns / 1000000 > gVcnMaxPendMs)
+                    gVcnMaxPendMs = static_cast<uint32_t>(ns / 1000000);
+                if (ns > 10000000000ull) {   // 10 s (waits are per client now, so this holds back the video client only)
+                    if (OSCompareAndSwap(0, 1, reinterpret_cast<volatile UInt32 *>(&gVcnStuck)))
+                        OSIncrementAtomic(&gVcnStuckCount);
+                    break;
+                }
+            }
             if (q.fseq[i & 63] > done) {
                 if (q.fseq[i & 63] - 1 < r)
                     r = q.fseq[i & 63] - 1;
@@ -1113,7 +1341,8 @@ IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, 
     if (!qp->ready || !vmCtx(handle))
         return kIOReturnNotReady;
     GpuQueue &q = *qp;
-    const uint32_t need = n * 4 + 8;
+    // + 17: the in-ring VM flush a compute submission may need (below)
+    const uint32_t need = n * 4 + 8 + (q.gfx ? 0u : 17u);
     if (need + 16 > q.ringDw)
         return kIOReturnBadArgument;
     IOLockLock(gpuLock);
@@ -1138,6 +1367,37 @@ IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, 
         return kIOReturnBusy;
     }
     uint32_t k = 0;
+    if (!q.gfx && gRingFlush) {
+        // gfx_v11_0_ring_emit_vm_flush on the compute queue: the page-table base and a TLB invalidation of this VMID,
+        // executed by the compute pipe itself (invalidation engine 1) right before the IBs. The MMIO invalidation
+        // (engine 17, vmFlushTlb) did not reach that pipe reliably: the second process to use a VMID faulted on an IB
+        // that was mapped (2026-11-25: kext walk valid, hub fault at the same VA), and the queue then stopped.
+        VmCtx &c = vm[handle - 1];
+        const uint32_t vi = vmid - kFirstUserVmid;
+        if (q.seenCtx[vi] != handle || q.seenGen[vi] != c.gen) {
+            const uint64_t base = c.phys | 3;
+            ringPut(q, k++, 0xC0033700);                           // WRITE_DATA, dst register, engine ME
+            ringPut(q, k++, 0);
+            ringPut(q, k++, kRegCtx0BaseLo + 2 * vmid);
+            ringPut(q, k++, 0);
+            ringPut(q, k++, static_cast<uint32_t>(base));
+            ringPut(q, k++, 0xC0033700);
+            ringPut(q, k++, 0);
+            ringPut(q, k++, kRegCtx0BaseLo + 2 * vmid + 1);
+            ringPut(q, k++, 0);
+            ringPut(q, k++, static_cast<uint32_t>(base >> 32));
+            ringPut(q, k++, 0xC0053C00);                           // WAIT_REG_MEM: write reg0, wait (reg1 & mask) == ref
+            ringPut(q, k++, 0x00000043);                           // register space, operation 1, function 3 (equal)
+            ringPut(q, k++, kRegInvEng1Req);
+            ringPut(q, k++, kRegInvEng1Ack);
+            ringPut(q, k++, 0x00F80000u | (1u << vmid));
+            ringPut(q, k++, 1u << vmid);
+            ringPut(q, k++, 0x20);                                 // poll interval
+            q.seenCtx[vi] = handle;
+            q.seenGen[vi] = c.gen;
+            OSIncrementAtomic(&gRingFlushes);
+        }
+    }
     for (uint32_t i = 0; i < n; i++) {
         ringPut(q, k++, 0xC0023F00);                               // INDIRECT_BUFFER
         // the CP wants the canonical (sign-extended) address: an upper-half IB (bit 47, where RADV puts them) with a
@@ -1164,6 +1424,8 @@ IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, 
     q.fend[q.tail & 63] = q.wptr;
     __asm__ __volatile__("" ::: "memory");
     q.tail = q.tail + 1;
+    __asm__ __volatile__("" ::: "memory");
+    gSeqPub = seq;
     // BAR0 is write-combined: drain the WC buffers so the packets are in VRAM before the CP is told about them
     __asm__ __volatile__("sfence" ::: "memory");
     (void)*reinterpret_cast<volatile uint32_t *>(fbAper->getVirtualAddress() + q.ringOff);
@@ -1179,6 +1441,421 @@ IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, 
     IOLockUnlock(gpuLock);
     *seqOut = seq;
     return kIOReturnSuccess;
+}
+
+// --- VCN 4.0.2 unified ring and MMHUB VM translation (ported from Vermilion's phx_vcn_mmhub.cpp, MIT) ---------------
+
+static uint64_t phxNowNs() {
+    uint64_t ns;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+}
+
+// gpuLock held, GPU up: the GFX hub's protection-fault default page (see debug.phx_faultdef)
+void PhxBringup::faultDefaultOn() {
+    if (!gFaultPage) {
+        gFaultPage = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous,
+                                                                      4096, 0x00007FFFFFFFF000ull);
+        if (!gFaultPage || gFaultPage->prepare() != kIOReturnSuccess) {
+            OSSafeReleaseNULL(gFaultPage);
+            IOLog("PhxBringup: no page for the GFX fault default\n");
+            return;
+        }
+        bzero(gFaultPage->getBytesNoCopy(), 4096);
+    }
+    const uint64_t pa = gFaultPage->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+    wreg(kRegFaultDefLo, static_cast<uint32_t>(pa >> 12));
+    wreg(kRegFaultDefHi, static_cast<uint32_t>(pa >> 44));
+    wreg(kRegFaultCntl, rreg(kRegFaultCntl) | kFaultEnableDefault);
+    wreg(kRegInvEng17Req, 0x00F80001u);   // VMID 0, every flush type
+    for (int i = 0; i < 1000 && !(rreg(kRegInvEng17Ack) & 1u); i++)
+        IODelay(1);
+    gFaultDefApplied++;
+    IOLog("PhxBringup: GFX fault default page 0x%llx, FAULT_CNTL 0x%x\n", pa, rreg(kRegFaultCntl));
+}
+
+int PhxBringup::vmWalk(char *b, size_t n) {
+    const uint32_t vmid = static_cast<uint32_t>(gWalkVmid);
+    const uint64_t va = static_cast<uint64_t>(gWalkVa) & 0x0000FFFFFFFFFFFFull;
+    if (!mmio || !gpuLock || vmid < kFirstUserVmid || vmid >= kFirstUserVmid + kNumUserVmids)
+        return snprintf(b, n, "set debug.phx_vmwalk_vmid (8..15) and debug.phx_vmwalk_va");
+    IOLockLock(gpuLock);
+    const uint32_t handle = hwv[vmid - kFirstUserVmid].ctx;
+    int o = snprintf(b, n, "vmid %u ctx %u va 0x%llx;", vmid, handle, va);
+    if (handle) {
+        const VmCtx &c = vm[handle - 1];
+        uint32_t regLo, regHi;
+        regLo = rreg(kRegCtx0BaseLo + 2 * vmid); regHi = rreg(kRegCtx0BaseLo + 2 * vmid + 1);
+        o += snprintf(b + o, n - static_cast<size_t>(o), " root 0x%llx (hub base 0x%x_%08x, mm 0x%08x) used %u/%u;", c.phys, regHi, regLo,
+                      rreg(kMmCtx0BaseLo + 2 * vmid), c.used, c.pages);
+        uint64_t tbl = c.phys;
+        for (int shift = 39; shift >= 12 && static_cast<size_t>(o) < n; shift -= 9) {
+            const uint64_t *t = ptTable(c, tbl);
+            if (!t) { o += snprintf(b + o, n - static_cast<size_t>(o), " L%d table 0x%llx not ours", shift, tbl); break; }
+            const uint64_t e = t[(va >> shift) & 511];
+            o += snprintf(b + o, n - static_cast<size_t>(o), " L%d[%llu]=0x%llx", shift, (va >> shift) & 511, e);
+            if (!(e & 1))
+                break;
+            tbl = e & kPtAddrMask;
+        }
+    }
+    IOLockUnlock(gpuLock);
+    return o;
+}
+
+int PhxBringup::gcFaultStat(char *b, size_t n) {
+    if (!mmio || !gpuReady())
+        return snprintf(b, n, "gpu not ready");
+    const uint32_t st = rreg(kRegFaultStatus);
+    return snprintf(b, n, "applied %u; FAULT_CNTL 0x%08x DEFAULT 0x%x_%08x; STATUS 0x%08x (vmid %u cid %u rw %u) ADDR 0x%x_%08x (page); tlb flushes %d stale-ack %d timeouts %d max %u us; ring flushes %d",
+                    gFaultDefApplied, rreg(kRegFaultCntl), rreg(kRegFaultDefHi), rreg(kRegFaultDefLo), st, (st >> 20) & 15,
+                    (st >> 9) & 0x1ff, (st >> 18) & 1, rreg(kRegFaultAddrHi), rreg(kRegFaultAddrLo), (int)gInvCount, (int)gInvStaleAck,
+                    (int)gInvTimeouts, gInvMaxUs, (int)gRingFlushes);
+}
+
+// gpuLock held (or no submitter left): the hardware state behind the VCN queue and the MMHUB setup is gone
+void PhxBringup::vcnForget() {
+    gq[2].ready = false;
+    gVcnOn = 0;
+    gMmvmOn = 0;
+    gVcnStuck = 0;
+}
+
+int PhxBringup::vcnCtl(int v) {
+    if (!mmio || !fbAper || !fbMcBase)
+        return ENXIO;
+    if (!gVcnLock && !(gVcnLock = IOLockAlloc()))
+        return ENOMEM;
+    IOLockLock(gVcnLock);
+    int r = 0;
+    if (v == 0) {
+        if (gpuLock && gq[2].ready) {
+            IOLockLock(gpuLock);
+            const bool idle = gVcnStuck || queueFence(gq[2]) >= (gq[2].head != gq[2].tail ? gq[2].fseq[(gq[2].tail - 1) & 63] : 0);
+            if (idle && !gMmvmOn)
+                gq[2].ready = false;
+            else
+                r = EBUSY;   // pending VCN work or MMHUB VM still on
+            IOLockUnlock(gpuLock);
+        }
+        if (!r)
+            gVcnOn = 0;
+    } else if (v == 1) {
+        const uint32_t ps = rreg(kVcnPowerStatus);
+        if (ps == 0xFFFFFFFFu || (ps & 3) != 1) {
+            gVcnLastErr = 1; r = ENODEV;   // VCN0 not powered up (no bring-up in this boot)
+        } else {
+            const uint64_t mc = static_cast<uint64_t>(rreg(kVcnRbBaseLo)) | (static_cast<uint64_t>(rreg(kVcnRbBaseHi)) << 32);
+            const uint32_t rp = rreg(kVcnRbRptr), wp = rreg(kVcnRbWptr);
+            const uint64_t off = mc - fbMcBase;
+            // the ring must be 4 KiB of VRAM the CPU reaches through BAR0, with the fence page right behind it
+            if (mc < fbMcBase || (off & 0xFFF) || off + 0x2000 > fbAperLen || rreg(kVcnRbSize) != kVcnRingDw ||
+                (rreg(kVcnRbEnable) & 1) == 0) {
+                gVcnLastErr = 2; r = EINVAL;
+            } else if (rp != wp || (wp & 63) || wp >= kVcnRingDw) {
+                gVcnLastErr = 3; r = EBUSY;    // not idle
+            } else if (!gpuLock) {
+                r = ENXIO;
+            } else {
+                IOLockLock(gpuLock);   // the ring is the third queue on the global sequence
+                GpuQueue &q = gq[2];
+                bzero(&q, sizeof(q));
+                q.vcn = true;
+                q.ringOff = static_cast<uint32_t>(off);
+                q.ringDw = kVcnRingDw;
+                q.fenceOff = static_cast<uint32_t>(off + 0x1000);
+                q.wptr = q.doneEnd = wp;
+                gVcnStuck = 0;
+                gVcnForced = 0;
+                *reinterpret_cast<volatile uint32_t *>(fbAper->getVirtualAddress() + q.fenceOff) = static_cast<uint32_t>(gSeq);
+                __asm__ __volatile__("sfence" ::: "memory");
+                hdpFlush();
+                q.ready = true;
+                IOLockUnlock(gpuLock);
+                gVcnWptr = wp;
+                gVcnOn = 1;
+                gVcnLastErr = 0;
+                IOLog("PhxBringup: adopted VCN0 ring=+0x%llx wptr=0x%x\n", off, wp);
+            }
+        }
+    } else if (v == 2) {
+        if (!gVcnOn || !gq[2].ready || queueFence(gq[2]) < (gq[2].head != gq[2].tail ? gq[2].fseq[(gq[2].tail - 1) & 63] : 0)) {
+            r = gVcnOn ? EBUSY : EINVAL;
+        } else {
+            IOLockLock(gpuLock);
+            GpuQueue &q = gq[2];
+            for (uint32_t i = 0; i < 64; i++)
+                ringPut(q, i, i ? 0u : 0x00000001u);   // VCN_ENC_CMD_END + 63 VCN_ENC_CMD_NO_OP
+            q.wptr += 64;
+            q.doneEnd = q.wptr;   // nothing to retire: a ring test carries no fence
+            const uint32_t nw = static_cast<uint32_t>(q.wptr & (kVcnRingDw - 1));
+            __asm__ __volatile__("sfence" ::: "memory");
+            hdpFlush();
+            const uint64_t t0 = phxNowNs();
+            wreg(kVcnRbWptr, nw);
+            uint32_t rp = 0;
+            for (int i = 0; i < 2000 && (rp = rreg(kVcnRbRptr)) != nw; i++)
+                IODelay(10);
+            IOLockUnlock(gpuLock);
+            gVcnLastUs = static_cast<uint32_t>((phxNowNs() - t0) / 1000);
+            gVcnWptr = nw;
+            if (rp == nw) {
+                gVcnTestsOk++;
+            } else {
+                gVcnTestsFail++;
+                gVcnLastErr = 4;
+                gVcnOn = 0;   // stuck: stop using it
+                r = ETIMEDOUT;
+            }
+        }
+    } else {
+        r = EINVAL;
+    }
+    IOLockUnlock(gVcnLock);
+    return r;
+}
+
+int PhxBringup::vcnStat(char *b, size_t n) {
+    const bool up = vcnPowered();   // registers of an unpowered VCN read 0xffffffff; do not touch them then
+    const volatile uint32_t *fence = fbAper && gq[2].ready ? reinterpret_cast<const volatile uint32_t *>(fbAper->getVirtualAddress() + gq[2].fenceOff) : nullptr;
+    return snprintf(b, n, "vcn %d stuck %d (times %d) queue %d; wptr 0x%x; tests ok %u fail %u last %u us; last err %u; submits %lld; lost fences %u (last: seq 0x%llx fence 0x%x after %u ms); longest pending %u ms; UVD_POWER_STATUS 0x%08x UVD_STATUS 0x%08x RB_ENABLE 0x%08x RB_BASE 0x%x_%08x RB_SIZE 0x%x RPTR 0x%x WPTR 0x%x; fence 0x%x seq 0x%llx",
+                    gVcnOn, (int)gVcnStuck, (int)gVcnStuckCount, gq[2].ready ? 1 : 0, gVcnWptr, gVcnTestsOk, gVcnTestsFail, gVcnLastUs, gVcnLastErr,
+                    (long long)gVcnSubmits, gVcnLostFences, (unsigned long long)gVcnLostSeq, gVcnLostFence, gVcnLostAgeMs,
+                    gVcnMaxPendMs, mmio ? rreg(kVcnPowerStatus) : 0, up ? rreg(kVcnStatus) : 0, up ? rreg(kVcnRbEnable) : 0,
+                    up ? rreg(kVcnRbBaseHi) : 0, up ? rreg(kVcnRbBaseLo) : 0, up ? rreg(kVcnRbSize) : 0,
+                    up ? rreg(kVcnRbRptr) : 0, up ? rreg(kVcnRbWptr) : 0, fence ? fence[0] : 0, (unsigned long long)gSeq);
+}
+
+int PhxBringup::mmvmCtl(int v) {
+    if (!mmio || !gpuLock)
+        return ENXIO;
+    if (v != 0 && v != 1)
+        return EINVAL;
+    IOLockLock(gpuLock);
+    int r = 0;
+    if (v == 1 && !gMmvmOn) {
+        if (gq[2].ready && rreg(kVcnRbRptr) != rreg(kVcnRbWptr)) {
+            IOLockUnlock(gpuLock);
+            return EBUSY;   // VCN must be idle while its hub changes mode
+        }
+        if (!gMmDummy) {
+            gMmDummy = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous,
+                                                                        4096, 0x00007FFFFFFFF000ull);
+            if (!gMmDummy || gMmDummy->prepare() != kIOReturnSuccess) {
+                OSSafeReleaseNULL(gMmDummy);
+                IOLockUnlock(gpuLock);
+                return ENOMEM;
+            }
+            bzero(gMmDummy->getBytesNoCopy(), 4096);
+        }
+        const uint64_t dpa = gMmDummy->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+        gMmvmSaved[0] = rreg(kMmL2Cntl); gMmvmSaved[1] = rreg(kMmL2Cntl3); gMmvmSaved[2] = rreg(kMmL2Cntl4);
+        gMmvmSaved[3] = rreg(kMmL2Cntl5); gMmvmSaved[4] = rreg(kMmMxL1TlbCntl); gMmvmSaved[5] = rreg(kMmFaultCntl2);
+        gMmvmSaved[6] = rreg(kMmSysapDefLsb); gMmvmSaved[7] = rreg(kMmFaultDefLo);
+        gMmvmSaved[8] = rreg(kMmSysapDefMsb); gMmvmSaved[9] = rreg(kMmFaultDefHi);
+        gMmvmBad = 0;
+        // mmhub_v3_0_1_gart_enable, without context 0 (VMID 0 = display, the VCN ring and fence, IH: all inside the
+        // system aperture, which stays as the firmware set it)
+        for (uint32_t n = 0; n < 18; n++)
+            wreg(kMmEng0Sem + n, 0);
+        for (uint32_t n = 0; n < 18; n++) {
+            wreg(kMmEng0RangeLo + 2 * n, 0xFFFFFFFFu);
+            wreg(kMmEng0RangeLo + 2 * n + 1, 0x1F);
+        }
+        wreg(kMmSysapDefLsb, static_cast<uint32_t>(dpa >> 12));
+        wreg(kMmSysapDefMsb, static_cast<uint32_t>(dpa >> 44));
+        wreg(kMmFaultDefLo, static_cast<uint32_t>(dpa >> 12));
+        wreg(kMmFaultDefHi, static_cast<uint32_t>(dpa >> 44));
+        wreg(kMmIdApLowLo, 0xFFFFFFFFu);
+        wreg(kMmIdApLowLo + 1, 0xF);
+        for (uint32_t i = 2; i < 6; i++)
+            wreg(kMmIdApLowLo + i, 0);
+        wreg(kMmFaultCntl2, 0x000E0000);
+        for (uint32_t vmid = kFirstUserVmid; vmid < kFirstUserVmid + kNumUserVmids; vmid++) {
+            wreg(kMmCtx0StartLo + 2 * vmid, 0);
+            wreg(kMmCtx0StartLo + 2 * vmid + 1, 0);
+            wreg(kMmCtx0EndLo + 2 * vmid, 0xffffffff);
+            wreg(kMmCtx0EndLo + 2 * vmid + 1, 0xf);
+        }
+        wreg(kMmL2Cntl3, 0x80130009);
+        wreg(kMmL2Cntl4, 0x00000001);
+        wreg(kMmL2Cntl5, 0x00003FE0);
+        wreg(kMmL2Cntl, 0x00080E01);
+        wreg(kMmL2Cntl2, 0x00000003);
+        wreg(kMmMxL1TlbCntl, 0x00001859);
+        if (rreg(kMmMxL1TlbCntl) != 0x1859) gMmvmBad |= 1;
+        if (rreg(kMmL2Cntl) != 0x00080E01) gMmvmBad |= 2;
+        if (rreg(kMmL2Cntl3) != 0x80130009) gMmvmBad |= 4;
+        gMmvmOn = 1;
+        for (uint32_t i = 0; i < kNumUserVmids; i++) {   // contexts already holding a VMID: mirror their roots now
+            if (!hwv[i].ctx)
+                continue;
+            const uint32_t vmid = kFirstUserVmid + i;
+            const VmCtx &c = vm[hwv[i].ctx - 1];
+            wreg(kMmCtx0BaseLo + 2 * vmid, static_cast<uint32_t>(c.phys | 1));
+            wreg(kMmCtx0BaseLo + 2 * vmid + 1, static_cast<uint32_t>(c.phys >> 32));
+            wreg(kMmCtx0Cntl + vmid, 0x01fffe07);
+        }
+        mmhubFlush(0);
+        for (uint32_t i = 0; i < kNumUserVmids; i++)
+            if (hwv[i].ctx)
+                mmhubFlush(kFirstUserVmid + i);
+        IOLog("PhxBringup: MMHUB VM on (bad 0x%x)\n", gMmvmBad);
+    } else if (v == 0 && gMmvmOn) {
+        if (gq[2].ready && !gVcnStuck && rreg(kVcnRbRptr) != rreg(kVcnRbWptr)) {
+            IOLockUnlock(gpuLock);
+            return EBUSY;
+        }
+        for (uint32_t vmid = kFirstUserVmid; vmid < kFirstUserVmid + kNumUserVmids; vmid++)
+            wreg(kMmCtx0Cntl + vmid, 0x01fffe00);
+        wreg(kMmMxL1TlbCntl, gMmvmSaved[4]);
+        wreg(kMmL2Cntl, gMmvmSaved[0]);
+        wreg(kMmL2Cntl3, gMmvmSaved[1]);
+        wreg(kMmL2Cntl4, gMmvmSaved[2]);
+        wreg(kMmL2Cntl5, gMmvmSaved[3]);
+        wreg(kMmFaultCntl2, gMmvmSaved[5]);
+        wreg(kMmSysapDefLsb, gMmvmSaved[6]);
+        wreg(kMmSysapDefMsb, gMmvmSaved[8]);
+        wreg(kMmFaultDefLo, gMmvmSaved[7]);
+        wreg(kMmFaultDefHi, gMmvmSaved[9]);
+        wreg(kMmL2Cntl2, 0x00000003);
+        gMmvmOn = 0;
+        IOLog("PhxBringup: MMHUB VM off\n");
+    }
+    IOLockUnlock(gpuLock);
+    return r;
+}
+
+int PhxBringup::mmvmStat(char *b, size_t n) {
+    if (!mmio)
+        return snprintf(b, n, "no mmio");
+    int o = snprintf(b, n, "mmvm %d bad 0x%x; MX_L1_TLB_CNTL 0x%08x L2_CNTL 0x%08x L2_CNTL3 0x%08x L2_STATUS 0x%08x; fault status 0x%08x addr 0x%x_%08x; flushes %u (skipped %u) timeouts %u max %u us; vcn submits %lld; ctx:",
+                     gMmvmOn, gMmvmBad, rreg(kMmMxL1TlbCntl), rreg(kMmL2Cntl), rreg(kMmL2Cntl3), rreg(kMmL2Status),
+                     rreg(kMmFaultStatus), rreg(kMmFaultAddrHi), rreg(kMmFaultAddrLo), gMmvmFlushes, gMmvmFlushSkipped, gMmvmFlushTimeouts,
+                     gMmvmFlushMaxUs, (long long)gVcnSubmits);
+    for (uint32_t vmid = kFirstUserVmid; vmid < kFirstUserVmid + kNumUserVmids && o > 0 && static_cast<size_t>(o) < n; vmid++)
+        o += snprintf(b + o, n - static_cast<size_t>(o), " %u:%08x/%08x", vmid, rreg(kMmCtx0Cntl + vmid),
+                      rreg(kMmCtx0BaseLo + 2 * vmid));
+    return o;
+}
+
+bool PhxBringup::vcnSubmitReady() const {
+    if (gVcnStuck && gq[2].ready) {   // the slow job did finish: the queue is usable again
+        const GpuQueue &q = gq[2];
+        if (q.head == q.tail || queueFence(q) >= q.fseq[(q.tail - 1) & 63])
+            gVcnStuck = 0;
+    }
+    return gq[2].ready && !gVcnStuck && gMmvmOn && !gMmvmBad;
+}
+
+// A VCN unified-ring frame as Linux writes it (vcn_v2_0_enc_ring_emit_ib, emit_fence, insert_end, NOP pad to 64 dw):
+// IB {2, vmid, va_lo, va_hi, len} per IB, FENCE {3, addr_lo, addr_hi, seq, TRAP} into VRAM (VMID 0), END {1}
+IOReturn PhxBringup::gpuSubmitVcn(uint32_t handle, const uint64_t *ibVa, const uint32_t *ibDw, uint32_t n, uint64_t *seqOut) {
+    if (!vcnSubmitReady() || !vmCtx(handle))
+        return kIOReturnNotReady;
+    GpuQueue &q = gq[2];
+    const uint32_t need = (n * 5 + 6 + 63) & ~63u;
+    if (need + 64 > q.ringDw)
+        return kIOReturnBadArgument;
+    IOLockLock(gpuLock);
+    for (int spin = 0;; spin++) {
+        if (!q.ready) {   // went away while this thread waited for the lock
+            IOLockUnlock(gpuLock);
+            return kIOReturnNotReady;
+        }
+        const uint64_t done = queueFence(q);
+        while (q.head != q.tail && q.fseq[q.head & 63] <= done) {
+            q.doneEnd = q.fend[q.head & 63];
+            q.head++;
+        }
+        if (q.tail - q.head < 63 && q.wptr + need - q.doneEnd <= q.ringDw - 64)
+            break;
+        if (spin > 40000) {
+            IOLockUnlock(gpuLock);
+            return kIOReturnBusy;
+        }
+        IODelay(50);
+    }
+    const uint32_t vmid = vmBind(handle);
+    if (!vmid) {
+        IOLockUnlock(gpuLock);
+        return kIOReturnBusy;
+    }
+    if (!vm[handle - 1].usedVcn) {   // from here on this context's maps and unmaps invalidate MMHUB too
+        vm[handle - 1].usedVcn = true;
+        mmhubFlush(vmid);
+    }
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        ringPut(q, k++, 0x00000002);   // VCN_ENC_CMD_IB
+        ringPut(q, k++, vmid);
+        ringPut(q, k++, static_cast<uint32_t>(ibVa[i]) & ~3u);
+        ringPut(q, k++, static_cast<uint32_t>(ibVa[i] >> 32) & 0xFFFF);
+        ringPut(q, k++, ibDw[i]);
+    }
+    const uint64_t seq = ++gSeq;
+    hwv[vmid - kFirstUserVmid].lastSeq = seq;
+    const uint64_t fenceMc = fbMcBase + q.fenceOff;
+    ringPut(q, k++, 0x00000003);       // VCN_ENC_CMD_FENCE
+    ringPut(q, k++, static_cast<uint32_t>(fenceMc));
+    ringPut(q, k++, static_cast<uint32_t>(fenceMc >> 32));
+    ringPut(q, k++, static_cast<uint32_t>(seq));
+    ringPut(q, k++, 0x00000004);       // VCN_ENC_CMD_TRAP
+    ringPut(q, k++, 0x00000001);       // VCN_ENC_CMD_END
+    while (k < need)
+        ringPut(q, k++, 0);            // VCN_ENC_CMD_NO_OP
+    q.wptr += k;
+    q.fseq[q.tail & 63] = seq;
+    q.fend[q.tail & 63] = q.wptr;
+    gVcnSubAbs[q.tail & 63] = mach_absolute_time();
+    __asm__ __volatile__("" ::: "memory");
+    q.tail = q.tail + 1;
+    __asm__ __volatile__("" ::: "memory");
+    gSeqPub = seq;
+    __asm__ __volatile__("sfence" ::: "memory");
+    (void)*reinterpret_cast<volatile uint32_t *>(fbAper->getVirtualAddress() + q.ringOff);
+    hdpFlush();
+    wreg(kVcnRbWptr, static_cast<uint32_t>(q.wptr & (q.ringDw - 1)));
+    gVcnWptr = static_cast<uint32_t>(q.wptr & (q.ringDw - 1));
+    OSIncrementAtomic64(&gVcnSubmits);
+    IOLockUnlock(gpuLock);
+    *seqOut = seq;
+    return kIOReturnSuccess;
+}
+
+static int phxVmWalkSysctl SYSCTL_HANDLER_ARGS {
+    char b[512];
+    const int len = gPhx ? gPhx->vmWalk(b, sizeof b) : snprintf(b, sizeof b, "no PhxBringup");
+    return SYSCTL_OUT(req, b, static_cast<size_t>(len) + 1);
+}
+static int phxGcFaultStatSysctl SYSCTL_HANDLER_ARGS {
+    char b[384];
+    const int len = gPhx ? gPhx->gcFaultStat(b, sizeof b) : snprintf(b, sizeof b, "no PhxBringup");
+    return SYSCTL_OUT(req, b, static_cast<size_t>(len) + 1);
+}
+static int phxVcnSysctl SYSCTL_HANDLER_ARGS {
+    int v = gVcnOn;
+    const int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr)
+        return err;
+    return gPhx ? gPhx->vcnCtl(v) : ENXIO;
+}
+static int phxVcnStatSysctl SYSCTL_HANDLER_ARGS {
+    char b[640];
+    const int len = gPhx ? gPhx->vcnStat(b, sizeof b) : snprintf(b, sizeof b, "no PhxBringup");
+    return SYSCTL_OUT(req, b, static_cast<size_t>(len) + 1);
+}
+static int phxMmvmSysctl SYSCTL_HANDLER_ARGS {
+    int v = gMmvmOn;
+    const int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr)
+        return err;
+    return gPhx ? gPhx->mmvmCtl(v) : ENXIO;
+}
+static int phxMmvmStatSysctl SYSCTL_HANDLER_ARGS {
+    char b[768];
+    const int len = gPhx ? gPhx->mmvmStat(b, sizeof b) : snprintf(b, sizeof b, "no PhxBringup");
+    return SYSCTL_OUT(req, b, static_cast<size_t>(len) + 1);
 }
 
 // ---- build 49: frames copied into the scan-out by the GPU (phx_kcopy_abi.h) -------------------------------------
@@ -1746,6 +2423,21 @@ IOReturn PhxBringup::newUserClient(task_t owningTask, void *securityID, UInt32 t
         sysctl_register_oid(&sysctl__debug_phxbo_host_wire_err_ro);
         sysctl_register_oid(&sysctl__debug_phxbo_host_wire_err);
         sysctl_register_oid(&sysctl__debug_phxbo_host_readonly);
+        sysctl_register_oid(&sysctl__debug_phx_mmflush_all);
+        sysctl_register_oid(&sysctl__debug_phx_wait_us);
+        if (!gWaitLock)
+            gWaitLock = IOLockAlloc();
+        sysctl_register_oid(&sysctl__debug_phx_ringflush);
+        sysctl_register_oid(&sysctl__debug_phx_vmwalk_vmid);
+        sysctl_register_oid(&sysctl__debug_phx_vmwalk_va);
+        sysctl_register_oid(&sysctl__debug_phx_vmwalk);
+        sysctl_register_oid(&sysctl__debug_phx_faultdef);
+        sysctl_register_oid(&sysctl__debug_phx_gcfault_stat);
+        sysctl_register_oid(&sysctl__debug_phxvcn);
+        sysctl_register_oid(&sysctl__debug_phxvcn_stat);
+        sysctl_register_oid(&sysctl__debug_phxmmvm);
+        sysctl_register_oid(&sysctl__debug_phxmmvm_stat);
+        gPhx = this;
     }
     if (type != PHXN_UC_TYPE)
         return kIOReturnBadArgument;
@@ -1939,7 +2631,7 @@ IOReturn IOAccelPhxNativeClient::doQueryInfo(IOExternalMethodArguments *a) {
     inf.abi_version = PHXN_ABI_VERSION;
     inf.kext_build = PHX_KEXT_BUILD;
     inf.reserved[2] = PHXN_ABI_MINOR;
-    inf.flags = PHXN_INFO_S1B_POSITIVE | PHXN_INFO_NATIVE_BOOT;
+    inf.flags = PHXN_INFO_S1B_POSITIVE | PHXN_INFO_NATIVE_BOOT | (owner->vcnSubmitReady() ? PHXN_INFO_VCN : 0u);
     inf.vmid = PHXN_VMID;
     inf.gb_addr_config = owner->gbAddrConfig();   // 0 on an unknown chip: RADV then refuses the device
     inf.gc_version = owner->gcVersion();
@@ -2315,8 +3007,11 @@ IOReturn IOAccelPhxNativeClient::doSubmit(IOExternalMethodArguments *a) {
     for (uint32_t i = 0; i < h.num_ibs; i++) {
         phxn_cs_ib ib;
         bcopy(in + sizeof(h) + i * sizeof(ib), &ib, sizeof(ib));
-        if (ib._pad || (ib.ip_type != PHX_AMDGPU_HW_IP_GFX && ib.ip_type != PHX_AMDGPU_HW_IP_COMPUTE) || ib.ip_instance != 0 || ib.ring != 0)
+        if (ib._pad || (ib.ip_type != PHX_AMDGPU_HW_IP_GFX && ib.ip_type != PHX_AMDGPU_HW_IP_COMPUTE &&
+                        ib.ip_type != PHX_AMDGPU_HW_IP_VCN_ENC) || ib.ip_instance != 0 || ib.ring != 0)
             return kIOReturnBadArgument;
+        if (ib.ip_type == PHX_AMDGPU_HW_IP_VCN_ENC && !owner->vcnSubmitReady())
+            return kIOReturnNotReady;   // VCN IBs need debug.phxvcn=1 and debug.phxmmvm=1
         if (ib.ib_bytes == 0 || (ib.ib_bytes & 3) || ib.ib_bytes > 0xFFFFFu * 4)
             return kIOReturnBadArgument;
         if (!vaCanonical(ib.va_start) || (ib.va_start & 3))
@@ -2379,9 +3074,18 @@ IOReturn IOAccelPhxNativeClient::doSubmit(IOExternalMethodArguments *a) {
         bcopy(in + sizeof(h), &ib0, sizeof(ib0));
         if (!ensureVmid())
             return kIOReturnNoResources;
-        const IOReturn r = owner->gpuSubmit(vmid, ib0.ip_type == PHX_AMDGPU_HW_IP_GFX, va, dw, h.num_ibs, &seq);
+        for (uint32_t i = 1; i < h.num_ibs; i++) {   // one engine per submission
+            phxn_cs_ib ibi;
+            bcopy(in + sizeof(h) + i * sizeof(ibi), &ibi, sizeof(ibi));
+            if ((ibi.ip_type == PHX_AMDGPU_HW_IP_VCN_ENC) != (ib0.ip_type == PHX_AMDGPU_HW_IP_VCN_ENC))
+                return kIOReturnBadArgument;
+        }
+        const IOReturn r = ib0.ip_type == PHX_AMDGPU_HW_IP_VCN_ENC
+                               ? owner->gpuSubmitVcn(vmid, va, dw, h.num_ibs, &seq)
+                               : owner->gpuSubmit(vmid, ib0.ip_type == PHX_AMDGPU_HW_IP_GFX, va, dw, h.num_ibs, &seq);
         if (r != kIOReturnSuccess)
             return r;
+        qUsed |= ib0.ip_type == PHX_AMDGPU_HW_IP_VCN_ENC ? 4u : 3u;   // gfx and compute IBs may share a queue
         lastSeq = seq;
         emitted = seq;   // externalMethod already holds `lock`
         if (fb) {
@@ -2415,10 +3119,13 @@ IOReturn IOAccelPhxNativeClient::doDbgSmu(IOExternalMethodArguments *a) {
     case PHX_PPSMC_AllowGfxOff:
     case PHX_PPSMC_DisallowGfxOff:
     case PHX_PPSMC_EnableGfxImu:
-    case PHX_PPSMC_PowerDownVcn:   // build 48: VCN bring-up from phxctl (hack vcn, Victus 740M)
-    case PHX_PPSMC_PowerUpVcn:
-    case PHX_PPSMC_PowerDownJpeg:
+    case PHX_PPSMC_PowerDownJpeg:   // build 48: VCN bring-up from phxctl (hack vcn, Victus 740M)
     case PHX_PPSMC_PowerUpJpeg:
+    case PHX_PPSMC_PowerUpVcn:
+        break;
+    case PHX_PPSMC_PowerDownVcn:   // only after a PowerUpVcn: a power-down of an engine that was never up hung the PMFW
+        if (!owner->vcnPowered())
+            return kIOReturnNotReady;
         break;
     default:
         return kIOReturnNotPermitted;
@@ -2538,10 +3245,11 @@ IOReturn IOAccelPhxNativeClient::doDbgWriteReg(IOExternalMethodArguments *a) {
         return kIOReturnUnsupported;
     if (!privileged)
         return kIOReturnNotPrivileged;
-    if (!shape(a, 2, 1, 0, 0) || a->scalarInput[0] > 0xFFFFFFFFull || a->scalarInput[1] > 0xFFFFFFFFull)
+    if ((!shape(a, 2, 1, 0, 0) && !shape(a, 3, 1, 0, 0)) || a->scalarInput[0] > 0xFFFFFFFFull || a->scalarInput[1] > 0xFFFFFFFFull)
         return kIOReturnBadArgument;
     uint32_t rb = 0;
-    IOReturn r = owner->writeReg(static_cast<uint32_t>(a->scalarInput[0]), static_cast<uint32_t>(a->scalarInput[1]), &rb);
+    const bool noRead = a->scalarInputCount == 3 && (a->scalarInput[2] & 1);
+    IOReturn r = owner->writeReg(static_cast<uint32_t>(a->scalarInput[0]), static_cast<uint32_t>(a->scalarInput[1]), &rb, noRead);
     a->scalarOutput[0] = rb;
     return r;
 }
@@ -2656,10 +3364,6 @@ IOReturn IOAccelPhxNativeClient::doWaitSeq(IOExternalMethodArguments *a) {
         uint64_t timeout = a->scalarInput[1];
         if (timeout > PHXN_WAIT_CAP_NS)
             timeout = PHXN_WAIT_CAP_NS;
-        uint64_t retired = owner->gpuRetired();
-        for (uint64_t waited = 0; retired < target && waited < timeout; waited += 100000) {
-            IODelay(100);
-            retired = owner->gpuRetired();
         }
         if (retired >= target) {
             // drop CPU cache lines so the CPU sees what the GPU wrote; under the lock, as another thread of the same
