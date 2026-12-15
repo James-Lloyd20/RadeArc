@@ -1,0 +1,104 @@
+name: Build PrimeBridge + patched NVRMFB (RTX path)
+
+# The RTX 3050 path on the HP Victus 15-fb3xxx: NullMoth 3.4.1 renders, PrimeBridge copies the frames to the Radeon
+# 740M that drives the internal panel. Follows Harshshah6/PrimeBridge-nomux-hp-victus docs/BUILDING.md, from pinned
+# commits; the fork ships no binaries. The Mac only installs the result (tools/mac/rtx.sh in the Hackintosh repo).
+on:
+  push:
+    paths: [ '.github/workflows/build-primebridge.yml' ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    env:
+      PB_REPO: Harshshah6/PrimeBridge-nomux-hp-victus
+      PB_SHA: cc253e06a56718b274fce1846fd98a9105edfaed
+      NM_REPO: nullmoth/nvidia-macos-driver
+      NM_TAG: v3.4.1
+      OGKM_TAG: '620.70.06'
+      OGKM_SHA: e3077a2e5fa1f4a4496b5234a73713176415befa
+      # what the fork's author recorded for the patched 3.4.1 binary (docs/BUILDING.md); a rebuild may differ
+      FORK_MD5: 45d6d7f72010a95d243d8cc01a74d0fe
+    steps:
+    - name: Sources (pinned)
+      run: |
+        set -e
+        git init -q pb && git -C pb remote add origin "https://github.com/$PB_REPO.git"
+        git -C pb fetch -q --depth 1 origin "$PB_SHA" && git -C pb checkout -q FETCH_HEAD
+        test "$(git -C pb rev-parse HEAD)" = "$PB_SHA"
+        git clone -q --depth 1 --branch "$NM_TAG" "https://github.com/$NM_REPO.git" nm
+        git clone -q --depth 1 --branch "$OGKM_TAG" https://github.com/NVIDIA/open-gpu-kernel-modules.git ogkm
+        test "$(git -C ogkm rev-parse HEAD)" = "$OGKM_SHA"
+        echo "nullmoth $NM_TAG = $(git -C nm rev-parse HEAD)"
+    - name: PrimeBridge.kext
+      run: |
+        set -e
+        cd pb/PrimeBridge-source && SDK="$(xcrun --show-sdk-path)" sh ./build.sh
+        if otool -tv build/PrimeBridge.kext/Contents/MacOS/PrimeBridge | grep -qE 'cvtsi2sd|divsd'; then echo "FP in kernel code"; exit 1; fi
+        plutil -extract CFBundleVersion raw -o - build/PrimeBridge.kext/Contents/Info.plist
+    - name: NVRMFB 3.4.1 + nvfbforce
+      run: |
+        set -e
+        git -C nm apply "$PWD/pb/NVRMFB-patch/nvfbforce-2.9.patch"
+        test "$(git -C nm status --short)" = " M kexts/NVRMFB/fb/nvrm-fb.cpp"
+        # the seven NullMoth OGKM patches, file-name order, no fuzz (BUILDING.md step 2)
+        : > ogkm/.nm-patches
+        for f in nm/kexts/NVRM/patches/*.patch; do ok=0
+          for root in "" "src/nvidia-modeset"; do
+            if ( cd "ogkm/$root" && patch -t -p1 --fuzz=0 --dry-run < "$GITHUB_WORKSPACE/$f" >/dev/null 2>&1 \
+                 && patch -t -p1 --fuzz=0 --no-backup-if-mismatch < "$GITHUB_WORKSPACE/$f" >/dev/null ); then ok=1; break; fi
+          done
+          [ "$ok" = 1 ] || { echo "FAILED: $(basename "$f")"; exit 2; }
+          basename "$f" >> ogkm/.nm-patches
+        done
+        test "$(wc -l < ogkm/.nm-patches | tr -d ' ')" = 7
+        python3 - ogkm <<'PY'
+        import os, sys
+        t = sys.argv[1]
+        def edit(rel, old, new):
+            p = os.path.join(t, rel); s = open(p).read()
+            if new in s: return
+            assert s.count(old) == 1, f"{rel}: anchor found {s.count(old)} times"
+            open(p, "w").write(s.replace(old, new))
+        edit("src/common/sdk/nvidia/inc/cpuopsys.h",
+             "defined(__INTEGRITY) ) && !defined(nvmacosx)",
+             "defined(__INTEGRITY) || defined(NV_DARWIN) ) && !defined(nvmacosx)")
+        for rel in ("src/common/inc/nvVer.h", "src/common/inc/nvUnixVersion.h"):
+            edit(rel, "defined(NV_QNX) || defined(NV_INTEGRITY) || \\",
+                      "defined(NV_QNX) || defined(NV_INTEGRITY) || defined(NV_DARWIN) || \\")
+        edit("src/common/inc/nvBldVer.h",
+             "#if defined(NV_LINUX) || defined(NV_BSD) || defined(NV_SUNOS)\n",
+             "#if defined(NV_LINUX) || defined(NV_BSD) || defined(NV_SUNOS) || defined(NV_DARWIN)\n")
+        print("source edits applied")
+        PY
+        mkdir -p nmbuild && (cd nm && OGKM="$GITHUB_WORKSPACE/ogkm" bash build/fb_build.sh kexts "$GITHUB_WORKSPACE/nmbuild")
+        K=out/NVRMFB-3.4.1.kext; mkdir -p "$K/Contents/MacOS"
+        cp nmbuild/NVRMFB.kext/Contents/MacOS/NVRMFB "$K/Contents/MacOS/NVRMFB"
+        cp nm/kexts/NVRMFB/fb/Info.plist "$K/Contents/Info.plist"
+        plutil -replace CFBundleVersion -string 3.4.1 "$K/Contents/Info.plist"
+        plutil -replace CFBundleShortVersionString -string 3.4.1 "$K/Contents/Info.plist"
+        chmod -R 755 "$K" && codesign -f -s - "$K"
+        test "$(plutil -extract CFBundleIdentifier raw -o - "$K/Contents/Info.plist")" = com.nullmoth.NVRMFB
+        n=$(strings "$K/Contents/MacOS/NVRMFB" | grep -c nvfbforce); echo "nvfbforce strings: $n"; test "$n" -gt 0
+    - name: Package
+      run: |
+        set -e
+        cp -R pb/PrimeBridge-source/build/PrimeBridge.kext out/
+        mkdir -p out/scripts/lib
+        cp pb/scripts/install-nvrmfb.sh pb/scripts/doctor.sh pb/scripts/uninstall.sh out/scripts/
+        cp pb/scripts/lib/common.sh out/scripts/lib/
+        cp pb/LICENSE out/PrimeBridge-LICENSE; cp pb/NVRMFB-patch/NullMoth-LICENSE pb/NVRMFB-patch/NullMoth-NOTICE out/
+        M=$(md5 -q out/NVRMFB-3.4.1.kext/Contents/MacOS/NVRMFB)
+        { echo "PrimeBridge $PB_REPO $PB_SHA"; echo "NullMoth $NM_REPO $NM_TAG $(git -C nm rev-parse HEAD)"
+          echo "OGKM $OGKM_TAG $OGKM_SHA, patches: $(tr '\n' ' ' < ogkm/.nm-patches)"
+          echo "NVRMFB md5 $M (fork author: $FORK_MD5, $([ "$M" = "$FORK_MD5" ] && echo same || echo different))"
+          echo "runner $(sw_vers -productVersion) $(xcrun clang --version | head -1), SDK $(xcrun --show-sdk-version)"; } | tee out/BUILD.txt
+        (cd out && find . -type f ! -name SHA256.txt | sort | xargs shasum -a 256 > SHA256.txt && wc -l SHA256.txt)
+    - uses: actions/upload-artifact@v4
+      with:
+        name: primebridge
+        path: out
