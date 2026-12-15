@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15-intel
+    runs-on: macos-15   # arm64; kexts are cross-built for x86_64 (macos-15-intel got no runner, 16/12)
     env:
       PB_REPO: Harshshah6/PrimeBridge-nomux-hp-victus
       PB_SHA: cc253e06a56718b274fce1846fd98a9105edfaed
@@ -88,6 +88,8 @@ jobs:
       run: |
         set -e
         cp -R pb/PrimeBridge-source/build/PrimeBridge.kext out/
+        for b in out/PrimeBridge.kext/Contents/MacOS/PrimeBridge out/NVRMFB-3.4.1.kext/Contents/MacOS/NVRMFB; do
+          test "$(lipo -archs "$b")" = x86_64 || { echo "$b is $(lipo -archs "$b"), not x86_64"; exit 1; }; done
         mkdir -p out/scripts/lib
         cp pb/scripts/install-nvrmfb.sh pb/scripts/doctor.sh pb/scripts/uninstall.sh out/scripts/
         cp pb/scripts/lib/common.sh out/scripts/lib/
